@@ -1,0 +1,13 @@
+{
+  "appId": "com.ma.moullhanout",
+  "appName": "Moul Lhanout",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "backgroundColor": "#0a2118",
+    "allowMixedContent": false
+  }
+}

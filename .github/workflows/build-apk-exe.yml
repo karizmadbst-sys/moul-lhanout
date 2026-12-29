@@ -1,0 +1,180 @@
+name: Build Android APK & Windows EXE
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Multiplayer server URL (https://...) — optional'
+        required: false
+        default: 'https://ais-pre-hdraovoulhebgoy2nvmnjj-1003976556640.europe-west2.run.app'
+        type: string
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+env:
+  DEFAULT_SERVER_URL: 'https://ais-pre-hdraovoulhebgoy2nvmnjj-1003976556640.europe-west2.run.app'
+
+jobs:
+  build-android-apk:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web assets
+        env:
+          VITE_SERVER_URL: ${{ github.event.inputs.server_url || vars.VITE_SERVER_URL || env.DEFAULT_SERVER_URL }}
+        run: npm run build
+
+      - name: Install Capacitor (CI only)
+        run: npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+
+      - name: Generate and configure Android project
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node -e '
+            const fs = require("fs");
+            const path = "android/app/src/main/AndroidManifest.xml";
+            let xml = fs.readFileSync(path, "utf8");
+            if (!xml.includes("android:screenOrientation=")) {
+              xml = xml.replace(
+                "<activity",
+                "<activity android:screenOrientation=\"sensorLandscape\""
+              );
+            }
+            const perms = [
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.ACCESS_NETWORK_STATE"
+            ];
+            for (const p of perms) {
+              if (!xml.includes(p)) {
+                xml = xml.replace(
+                  "</manifest>",
+                  `    <uses-permission android:name="${p}" />\n</manifest>`
+                );
+              }
+            }
+            fs.writeFileSync(path, xml, "utf8");
+          '
+          npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Copy APK artifact
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk Moul-Lhanout.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoulLhanout-Android-APK
+          path: Moul-Lhanout.apk
+          retention-days: 30
+
+  build-windows-exe:
+    name: Build Windows EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web assets for Electron
+        shell: bash
+        env:
+          VITE_BASE: './'
+          VITE_SERVER_URL: ${{ github.event.inputs.server_url || vars.VITE_SERVER_URL || env.DEFAULT_SERVER_URL }}
+        run: npm run build
+
+      - name: Stage clean Electron package
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            fs.rmSync("electron-stage", { recursive: true, force: true });
+            fs.mkdirSync("electron-stage", { recursive: true });
+            fs.cpSync("dist", "electron-stage/dist", { recursive: true });
+            fs.copyFileSync("electron/main.cjs", "electron-stage/main.cjs");
+            fs.copyFileSync("electron/electron-builder.json", "electron-stage/electron-builder.json");
+            fs.writeFileSync(
+              "electron-stage/package.json",
+              JSON.stringify({
+                name: "moul-lhanout",
+                productName: "Moul Lhanout",
+                version: "1.0.0",
+                description: "Moroccan 3D grocery store simulator",
+                main: "main.cjs",
+                author: "Moul Lhanout"
+              }, null, 2)
+            );
+          '
+
+      - name: Build Windows EXE with electron-builder
+        working-directory: electron-stage
+        shell: bash
+        run: |
+          npm install --save-dev electron@35 electron-builder@26
+          npx electron-builder --win --config electron-builder.json
+
+      - name: Upload Windows EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: MoulLhanout-Windows-EXE
+          path: electron-stage/release/*.exe
+          retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-android-apk, build-windows-exe]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: MoulLhanout-Android-APK
+          path: release-assets
+
+      - name: Download Windows EXE
+        uses: actions/download-artifact@v4
+        with:
+          name: MoulLhanout-Windows-EXE
+          path: release-assets
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*

@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+android/
+electron-stage/
+release/
+*.apk
+*.exe

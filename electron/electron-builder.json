@@ -1,0 +1,34 @@
+{
+  "appId": "com.ma.moullhanout",
+  "productName": "Moul Lhanout",
+  "directories": {
+    "output": "release"
+  },
+  "files": [
+    "dist/**/*",
+    "main.cjs",
+    "package.json"
+  ],
+  "asar": true,
+  "win": {
+    "target": [
+      {
+        "target": "portable",
+        "arch": ["x64"]
+      },
+      {
+        "target": "nsis",
+        "arch": ["x64"]
+      }
+    ]
+  },
+  "portable": {
+    "artifactName": "Moul-Lhanout-Portable.exe"
+  },
+  "nsis": {
+    "artifactName": "Moul-Lhanout-Setup.exe",
+    "oneClick": false,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true
+  }
+}

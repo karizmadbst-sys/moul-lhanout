@@ -90,13 +90,23 @@ export class CoopNetClient {
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
+  private serverBaseUrl(): string {
+    const raw = String(import.meta.env.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
+    if (raw && /^https?:\/\//i.test(raw)) {
+      return raw;
+    }
+    return window.location.origin;
+  }
+
   private wsUrl(): string {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/ws`;
+    const base = this.serverBaseUrl();
+    const url = new URL(base);
+    const proto = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${url.host}/ws`;
   }
 
   private apiUrl(path: string): string {
-    return `${window.location.origin}${path}`;
+    return `${this.serverBaseUrl()}${path}`;
   }
 
   private clearConnectTimeout(): void {
