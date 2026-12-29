@@ -139,6 +139,7 @@ jobs:
               }, null, 2)
             );
           '
+          npx esbuild server.ts --bundle --platform=node --format=cjs --external:vite --banner:js="const _imUrl = require('url').pathToFileURL(__filename).href;" --define:import.meta.url=_imUrl --outfile=electron-stage/lan-server.cjs
 
       - name: Build Windows EXE with electron-builder
         working-directory: electron-stage

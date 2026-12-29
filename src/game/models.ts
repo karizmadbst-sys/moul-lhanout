@@ -19,6 +19,7 @@ import {
   createHanoutPlaqueTexture,
   createMoroccanCalendarTexture,
   createReceiptTexture,
+  createBedroomDoorSignTexture,
   createRegisterDisplay,
   createShopReturnSignTexture,
   createShopSignTexture,
@@ -2701,8 +2702,21 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   };
 }
 
-export function buildHomeRoom(scene: THREE.Scene): HomeWorld {
-  const originX = 28;
+export function buildHomeRoom(
+  scene: THREE.Scene,
+  opts?: {
+    originX?: number;
+    pillowColor?: string;
+    otherDoorTitle?: string;
+    otherDoorSubtitle?: string;
+    otherDoorLabel?: string;
+  },
+): HomeWorld {
+  const originX = opts?.originX ?? 28;
+  const pillowColor = opts?.pillowColor ?? '#1b6548';
+  const otherDoorTitle = opts?.otherDoorTitle ?? 'بيت صاحبي';
+  const otherDoorSubtitle = opts?.otherDoorSubtitle ?? 'دوز للبيت الثاني';
+  const otherDoorLabel = opts?.otherDoorLabel ?? 'دخل لبيت صاحبي';
   const roomW = 5.2;
   const roomD = 4.8;
   const roomH = 3.0;
@@ -2849,7 +2863,7 @@ export function buildHomeRoom(scene: THREE.Scene): HomeWorld {
   blanket.castShadow = true;
   group.add(blanket);
 
-  const pillowMat = new THREE.MeshStandardMaterial({ color: '#1b6548', roughness: 0.84 });
+  const pillowMat = new THREE.MeshStandardMaterial({ color: pillowColor, roughness: 0.84 });
   const pillowGoldMat = new THREE.MeshStandardMaterial({ color: '#d4a644', roughness: 0.82 });
   for (const px of [-0.36, 0.36]) {
     const pillow = new THREE.Mesh(new THREE.BoxGeometry(0.56, 0.15, 0.34), pillowMat);
@@ -3143,6 +3157,48 @@ export function buildHomeRoom(scene: THREE.Scene): HomeWorld {
   };
   group.add(shopDoorHit);
   interactables.push(shopDoorHit);
+
+  // Connecting interior door on the west wall to the second friend's identical bedroom
+  const friendDoorX = -halfW + 0.04;
+  const friendDoorZ = 0.95;
+  const friendDoorMat = new THREE.MeshStandardMaterial({ color: '#5b391b', roughness: 0.58 });
+  const fdTop = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.1, 1.12), darkWoodMat);
+  fdTop.position.set(friendDoorX + 0.03, 2.18, friendDoorZ);
+  group.add(fdTop);
+  const fdLeft = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.18, 0.09), darkWoodMat);
+  fdLeft.position.set(friendDoorX + 0.03, 1.09, friendDoorZ - 0.52);
+  group.add(fdLeft);
+  const fdRight = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.18, 0.09), darkWoodMat);
+  fdRight.position.set(friendDoorX + 0.03, 1.09, friendDoorZ + 0.52);
+  group.add(fdRight);
+  const fdPanel = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.13, 0.96), friendDoorMat);
+  fdPanel.position.set(friendDoorX + 0.02, 1.065, friendDoorZ);
+  group.add(fdPanel);
+  const fdKnob = new THREE.Mesh(new THREE.SphereGeometry(0.04, 12, 12), brassMat);
+  fdKnob.position.set(friendDoorX + 0.1, 1.04, friendDoorZ + 0.34);
+  group.add(fdKnob);
+
+  const friendSign = new THREE.Mesh(
+    new THREE.BoxGeometry(0.05, 0.28, 0.96),
+    new THREE.MeshStandardMaterial({
+      map: createBedroomDoorSignTexture(otherDoorTitle, otherDoorSubtitle),
+      roughness: 0.42,
+    }),
+  );
+  friendSign.position.set(friendDoorX + 0.05, 2.48, friendDoorZ);
+  group.add(friendSign);
+
+  const friendDoorHit = new THREE.Mesh(
+    new THREE.BoxGeometry(0.32, 2.25, 1.06),
+    new THREE.MeshBasicMaterial({ visible: false }),
+  );
+  friendDoorHit.position.set(friendDoorX + 0.14, 1.12, friendDoorZ);
+  friendDoorHit.userData = {
+    interactType: 'friend_room_door',
+    label: otherDoorLabel,
+  };
+  group.add(friendDoorHit);
+  interactables.push(friendDoorHit);
 
   return {
     group,

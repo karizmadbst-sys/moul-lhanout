@@ -12,6 +12,7 @@ export type InteractType =
   | 'shop_door'
   | 'bed'
   | 'alarm_clock'
+  | 'friend_room_door'
   | 'delivery';
 export type PlayerLocation = 'shop' | 'home';
 export type PlayerRole = 'cashier' | 'helper';

@@ -285,6 +285,8 @@ export class MoulLhanoutEngine {
   private produceLamp: THREE.PointLight;
   private shop: ShopWorld;
   private home: HomeWorld | null = null;
+  private home2: HomeWorld | null = null;
+  private activeHomeRoom: 1 | 2 = 1;
   private neighborhood: NeighborhoodController;
   private deliveryVan: DeliveryVanController;
   private streetVisible = true;
@@ -410,15 +412,44 @@ export class MoulLhanoutEngine {
     this.scheduleNextFrame();
   }
 
-  private ensureHomeLoaded(): HomeWorld {
+  private getMyDefaultHomeRoom(): 1 | 2 {
+    return this.isCoop && !this.isHostPlayer ? 2 : 1;
+  }
+
+  private getActiveHome(): HomeWorld | null {
+    return this.activeHomeRoom === 2 ? this.home2 : this.home;
+  }
+
+  private ensureHomeLoaded(room?: 1 | 2): HomeWorld {
+    const target: 1 | 2 = room ?? this.activeHomeRoom;
+    this.activeHomeRoom = target;
+    if (target === 2) {
+      if (!this.home2) {
+        this.home2 = buildHomeRoom(this.scene, {
+          originX: 40,
+          pillowColor: '#c8722c',
+          otherDoorTitle: 'بيت مول الحانوت',
+          otherDoorSubtitle: 'دوز للبيت الأول',
+          otherDoorLabel: 'دخل لبيت مول الحانوت',
+        });
+      }
+      return this.home2;
+    }
     if (!this.home) {
-      this.home = buildHomeRoom(this.scene);
+      this.home = buildHomeRoom(this.scene, {
+        originX: 28,
+        pillowColor: '#1b6548',
+        otherDoorTitle: 'بيت صاحبي',
+        otherDoorSubtitle: 'دوز للبيت الثاني',
+        otherDoorLabel: 'دخل لبيت صاحبي',
+      });
     }
     return this.home;
   }
 
   private syncActiveArea(): void {
-    const inHome = this.location === 'home' && this.home !== null;
+    const active = this.getActiveHome();
+    const inHome = this.location === 'home' && active !== null;
 
     const useLightMode = this.isLowEndDevice || this.isTouchDevice || this.autoQualityDropped;
     this.shop.group.visible = !inHome;
@@ -432,9 +463,16 @@ export class MoulLhanoutEngine {
     }
 
     if (this.home) {
-      this.home.group.visible = inHome;
-      this.home.lampLight.visible = inHome;
-      this.home.ceilLight.visible = inHome;
+      const show1 = inHome && this.activeHomeRoom === 1;
+      this.home.group.visible = show1;
+      this.home.lampLight.visible = show1;
+      this.home.ceilLight.visible = show1;
+    }
+    if (this.home2) {
+      const show2 = inHome && this.activeHomeRoom === 2;
+      this.home2.group.visible = show2;
+      this.home2.lampLight.visible = show2;
+      this.home2.ceilLight.visible = show2;
     }
 
     const showStreet = !inHome && !(this.shopClosed && this.shutterProgress >= 0.99);
@@ -796,6 +834,7 @@ export class MoulLhanoutEngine {
     this.isCoop = true;
     this.myPlayerId = myId;
     this.isHostPlayer = isHost;
+    this.activeHomeRoom = isHost ? 1 : 2;
     this.myRole = myRole;
     this.mode = 'playing';
     this.location = 'shop';
@@ -827,6 +866,7 @@ export class MoulLhanoutEngine {
     this.isCoop = false;
     this.myPlayerId = null;
     this.isHostPlayer = true;
+    this.activeHomeRoom = 1;
     this.myRole = 'cashier';
     this.pendingStockPicks = {};
     this.paymentCustomerId = null;
@@ -1018,7 +1058,7 @@ export class MoulLhanoutEngine {
       this.alarmRinging = state.alarmRinging;
       this.lastSleepAlarmRinging = state.alarmRinging;
       if (document.pointerLockElement) document.exitPointerLock?.();
-      const home = this.ensureHomeLoaded();
+      const home = this.ensureHomeLoaded(this.getMyDefaultHomeRoom());
       this.location = 'home';
       this.playerPos.copy(home.bedSleepPos);
       this.yaw = -1.52;
@@ -1035,7 +1075,7 @@ export class MoulLhanoutEngine {
       this.sleepWakeAt = state.sleepWakeAt;
       if (wakeChanged) this.emitDaySummary();
     } else if (!state.sleepOpen && this.lastSleepOpen) {
-      // Waking up after 30s into next morning: stay in bedroom beside ringing alarm clock, shutter still closed!
+      // Waking up after 30s into next morning: stay in each player's own bedroom beside their ringing alarm clock
       this.lastSleepOpen = false;
       if (this.alarmTimeoutId !== null) {
         window.clearTimeout(this.alarmTimeoutId);
@@ -1044,13 +1084,9 @@ export class MoulLhanoutEngine {
       this.sleepWakeAt = null;
       this.alarmRinging = state.alarmRinging;
       this.lastSleepAlarmRinging = state.alarmRinging;
-      const home = this.ensureHomeLoaded();
+      const home = this.ensureHomeLoaded(this.getMyDefaultHomeRoom());
       this.location = 'home';
       this.playerPos.copy(home.wakeStandPos);
-      if (!this.isHostPlayer) {
-        this.playerPos.x += 0.55;
-        this.playerPos.z += 0.28;
-      }
       this.yaw = home.wakeYaw;
       this.pitch = home.wakePitch;
       this.carried = [];
@@ -1467,12 +1503,13 @@ export class MoulLhanoutEngine {
     }
     this.raycaster.setFromCamera(this.centerNDC, this.camera);
     let activeTargets: THREE.Object3D[];
-    if (this.location === 'home' && this.home) {
+    const activeHome = this.getActiveHome();
+    if (this.location === 'home' && activeHome) {
       this._rayTargets.length = 0;
-      const items = this.home.interactables;
+      const items = activeHome.interactables;
       for (let i = 0; i < items.length; i++) {
         const obj = items[i];
-        if (obj === this.home.alarmHit && !this.alarmRinging) continue;
+        if (obj === activeHome.alarmHit && !this.alarmRinging) continue;
         this._rayTargets.push(obj);
       }
       activeTargets = this._rayTargets;
@@ -1582,6 +1619,8 @@ export class MoulLhanoutEngine {
       this.goToSleep();
     } else if (interactType === 'alarm_clock') {
       this.stopAlarmClock();
+    } else if (interactType === 'friend_room_door') {
+      this.switchBedroom();
     }
   }
 
@@ -1639,7 +1678,8 @@ export class MoulLhanoutEngine {
     this.savedShopYaw = this.yaw;
     shopAudio.playDoorWood();
     this.startTransition(() => {
-      const home = this.ensureHomeLoaded();
+      const targetRoom = this.getMyDefaultHomeRoom();
+      const home = this.ensureHomeLoaded(targetRoom);
       this.location = 'home';
       this.playerPos.copy(home.spawnPoint);
       this.yaw = home.spawnYaw;
@@ -1648,7 +1688,29 @@ export class MoulLhanoutEngine {
       this.syncActiveArea();
       this.updateCameraTransform(false);
       this.emitHUD();
-      this.cb.onToast?.('مرحبا بك فالدار! قصد الناموسية باش تنعس.', 'info');
+      this.cb.onToast?.(
+        targetRoom === 2
+          ? 'مرحبا بك فبيتك الثاني! قصد الناموسية باش تنعس.'
+          : 'مرحبا بك فالدار! قصد الناموسية باش تنعس.',
+        'info',
+      );
+    });
+  }
+
+  private switchBedroom(): void {
+    shopAudio.playDoorWood();
+    this.startTransition(() => {
+      const nextRoom: 1 | 2 = this.activeHomeRoom === 1 ? 2 : 1;
+      const home = this.ensureHomeLoaded(nextRoom);
+      this.location = 'home';
+      // Spawn cleanly inside the bedroom facing inward from the connecting west door
+      this.playerPos.set(home.originX - 1.55, 1.62, 0.95);
+      this.yaw = -Math.PI / 2;
+      this.pitch = -0.04;
+      this.currentTarget = null;
+      this.syncActiveArea();
+      this.updateCameraTransform(false);
+      this.emitHUD();
     });
   }
 
@@ -1750,7 +1812,7 @@ export class MoulLhanoutEngine {
     this.alarmRinging = true;
     this.lastSleepAlarmRinging = true;
 
-    const home = this.ensureHomeLoaded();
+    const home = this.ensureHomeLoaded(this.getMyDefaultHomeRoom());
     this.location = 'home';
     this.playerPos.copy(home.wakeStandPos);
     this.yaw = home.wakeYaw;
@@ -1797,7 +1859,7 @@ export class MoulLhanoutEngine {
     this.transition.alpha = 0;
     this.transition.onMid = () => {
       this.clearSleepAlarm();
-      const home = this.ensureHomeLoaded();
+      const home = this.ensureHomeLoaded(this.getMyDefaultHomeRoom());
       this.location = 'home';
       this.playerPos.copy(home.bedSleepPos);
       this.yaw = -1.52;
@@ -2761,7 +2823,8 @@ export class MoulLhanoutEngine {
   }
 
   private collides(x: number, z: number, r: number): boolean {
-    const world = this.location === 'home' && this.home ? this.home : this.shop;
+    const activeHome = this.getActiveHome();
+    const world = this.location === 'home' && activeHome ? activeHome : this.shop;
     const b = world.bounds;
     if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) return true;
     for (const c of world.colliders) {
@@ -2805,7 +2868,8 @@ export class MoulLhanoutEngine {
     }
     this.dayCycleAccum = 0;
 
-    if (this.location === 'home' && this.home) {
+    const activeHome = this.getActiveHome();
+    if (this.location === 'home' && activeHome) {
       if (this.mode === 'sleep' && this.sleepWakeAt !== null) {
         const sleepRatio = THREE.MathUtils.clamp(
           1 - (this.sleepWakeAt - Date.now()) / SLEEP_DURATION_MS,
@@ -2817,23 +2881,23 @@ export class MoulLhanoutEngine {
         if (this.scene.fog) this.scene.fog.color.copy(bg);
         this.hemiLight.intensity = 0.14 + sleepRatio * 0.42;
         this.sunLight.intensity = 0.05 + sleepRatio * 0.35;
-        this.home.lampLight.intensity = 1.6 - sleepRatio * 0.4 + Math.sin(this.elapsed * 1.4) * 0.12;
-        this.home.ceilLight.intensity = 0.25 + sleepRatio * 1.45;
+        activeHome.lampLight.intensity = 1.6 - sleepRatio * 0.4 + Math.sin(this.elapsed * 1.4) * 0.12;
+        activeHome.ceilLight.intensity = 0.25 + sleepRatio * 1.45;
       } else if (this.dayProgress < 0.48) {
         // Fresh morning daylight inside bedroom after waking up
         (this.scene.background as THREE.Color).set('#927f6a');
         if (this.scene.fog) this.scene.fog.color.set('#927f6a');
         this.hemiLight.intensity = 0.62;
         this.sunLight.intensity = 0.45;
-        this.home.lampLight.intensity = 1.1;
-        this.home.ceilLight.intensity = 2.1;
+        activeHome.lampLight.intensity = 1.1;
+        activeHome.ceilLight.intensity = 2.1;
       } else {
         (this.scene.background as THREE.Color).set('#0d1626');
         if (this.scene.fog) this.scene.fog.color.set('#0d1626');
         this.hemiLight.intensity = 0.28;
         this.sunLight.intensity = 0.15;
-        this.home.lampLight.intensity = 3.2 + Math.sin(this.elapsed * 2.4) * 0.22;
-        this.home.ceilLight.intensity = 1.6;
+        activeHome.lampLight.intensity = 3.2 + Math.sin(this.elapsed * 2.4) * 0.22;
+        activeHome.ceilLight.intensity = 1.6;
       }
       return;
     }
@@ -3051,35 +3115,40 @@ export class MoulLhanoutEngine {
         this.hudEmitAccum = 0;
         this.emitHUD();
       }
-    } else if (this.mode === 'sleep' && this.home) {
-      // Gentle breathing POV lying on the pillow beside the nightstand & alarm clock
-      this.updateDayCycle(dt);
-      const breathe = Math.sin(this.elapsed * 1.15);
-      this.camera.position.set(
-        this.home.bedSleepPos.x,
-        this.home.bedSleepPos.y + breathe * 0.014,
-        this.home.bedSleepPos.z,
-      );
-      this._euler.set(-0.14 + breathe * 0.018, -1.52 + Math.sin(this.elapsed * 0.35) * 0.04, 0, 'YXZ');
-      this.camera.quaternion.setFromEuler(this._euler);
-      if (this.sleepWakeAt !== null) {
-        const sleepRatio = THREE.MathUtils.clamp(
-          1 - (this.sleepWakeAt - Date.now()) / SLEEP_DURATION_MS,
-          0,
-          1,
+    } else if (this.mode === 'sleep') {
+      const sleepHome = this.getActiveHome();
+      if (sleepHome) {
+        // Gentle breathing POV lying on the pillow beside the nightstand & alarm clock
+        this.updateDayCycle(dt);
+        const breathe = Math.sin(this.elapsed * 1.15);
+        this.camera.position.set(
+          sleepHome.bedSleepPos.x,
+          sleepHome.bedSleepPos.y + breathe * 0.014,
+          sleepHome.bedSleepPos.z,
         );
-        // Race clock hands smoothly from midnight to 07:30 during the 30-second sleep
-        this.home.alarmHandH.rotation.z = -sleepRatio * Math.PI * 2 * (7.5 / 12);
-        this.home.alarmHandM.rotation.z = -sleepRatio * Math.PI * 2 * 7.5;
-      }
-      if (!this.isCoop && this.sleepWakeAt !== null && Date.now() >= this.sleepWakeAt) {
-        this.ensureAlarmTriggered();
+        this._euler.set(-0.14 + breathe * 0.018, -1.52 + Math.sin(this.elapsed * 0.35) * 0.04, 0, 'YXZ');
+        this.camera.quaternion.setFromEuler(this._euler);
+        if (this.sleepWakeAt !== null) {
+          const sleepRatio = THREE.MathUtils.clamp(
+            1 - (this.sleepWakeAt - Date.now()) / SLEEP_DURATION_MS,
+            0,
+            1,
+          );
+          // Race clock hands smoothly from midnight to 07:30 during the 30-second sleep
+          sleepHome.alarmHandH.rotation.z = -sleepRatio * Math.PI * 2 * (7.5 / 12);
+          sleepHome.alarmHandM.rotation.z = -sleepRatio * Math.PI * 2 * 7.5;
+        }
+        if (!this.isCoop && this.sleepWakeAt !== null && Date.now() >= this.sleepWakeAt) {
+          this.ensureAlarmTriggered();
+        }
       }
     }
 
-    // Smoothly interpolate teammate avatar in co-op
+    // Smoothly interpolate teammate avatar in co-op (only show when in same shop/bedroom)
     if (this.peerAvatar && this.peerVisible) {
-      const sameRoom = this.peerLocation === this.location;
+      const sameRoom =
+        this.peerLocation === this.location &&
+        (this.location !== 'home' || Math.abs(this.peerTargetPos.x - this.playerPos.x) < 6);
       this.peerAvatar.root.visible = sameRoom;
       if (sameRoom) {
         this.peerAvatar.root.position.lerp(this.peerTargetPos, Math.min(1, dt * 11));
@@ -3093,8 +3162,9 @@ export class MoulLhanoutEngine {
     }
 
     // Animate 3D bedside alarm clock shaking, hammer clattering & pulsing glow while ringing
-    if (this.location === 'home' && this.home) {
-      const h = this.home;
+    const alarmHome = this.getActiveHome();
+    if (this.location === 'home' && alarmHome) {
+      const h = alarmHome;
       if (this.alarmRinging) {
         const shake = Math.sin(this.elapsed * 58);
         h.alarmClockGroup.rotation.z = shake * 0.1;

@@ -961,6 +961,10 @@ export function createShopReturnSignTexture(): THREE.CanvasTexture {
   return drawDoorPlaque('الحانوت', 'رجع للخدمة');
 }
 
+export function createBedroomDoorSignTexture(title: string, subtitle: string): THREE.CanvasTexture {
+  return drawDoorPlaque(title, subtitle);
+}
+
 export function createNameplateTexture(name: string, roleLabel: string, color: string): THREE.CanvasTexture {
   const c = makeCanvas(512, 148);
   const ctx = c.getContext('2d')!;

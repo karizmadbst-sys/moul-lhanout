@@ -5,6 +5,7 @@ import type {
   SyncGameState,
   ToastType,
 } from './data';
+import { OfflineP2PGuest, OfflineP2PHost } from './offlineHost';
 
 export interface NetCallbacks {
   onJoined?: (playerId: string, room: CoopRoomState, state: SyncGameState) => void;
@@ -28,10 +29,86 @@ export interface NetCallbacks {
 }
 
 const SESSION_KEY = 'moul_lhanout_session_id';
+const SERVER_URL_KEY = 'moul_lhanout_server_url';
 const WS_CONNECT_TIMEOUT_MS = 2500;
 const WS_ROOM_ACK_TIMEOUT_MS = 3500;
 const HTTP_TIMEOUT_MS = 6500;
 const HTTP_POLL_MS = 220;
+
+export function normalizeServerUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  // Assume http:// for local LAN IPs (e.g., 192.168.43.1:3000 or localhost:3000)
+  return `http://${trimmed}`;
+}
+
+export function getServerUrlOverride(): string {
+  try {
+    return normalizeServerUrl(localStorage.getItem(SERVER_URL_KEY) || '');
+  } catch {
+    return '';
+  }
+}
+
+export function setServerUrlOverride(raw: string): string {
+  const clean = normalizeServerUrl(raw);
+  try {
+    if (clean) {
+      localStorage.setItem(SERVER_URL_KEY, clean);
+    } else {
+      localStorage.removeItem(SERVER_URL_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return clean;
+}
+
+export async function discoverLanServer(extraUrl?: string): Promise<string | null> {
+  const candidates = new Set<string>();
+  const extra = normalizeServerUrl(extraUrl || '');
+  if (extra) candidates.add(extra);
+  const saved = getServerUrlOverride();
+  if (saved) candidates.add(saved);
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
+    const host = window.location.hostname;
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) ||
+      /^10\./.test(host)
+    ) {
+      candidates.add(window.location.origin);
+    }
+  }
+  // Common phone & PC Hotspot gateways
+  candidates.add('http://192.168.43.1:3000'); // Android Hotspot
+  candidates.add('http://172.20.10.1:3000'); // iPhone Hotspot
+  candidates.add('http://192.168.137.1:3000'); // Windows Mobile Hotspot
+  candidates.add('http://192.168.1.1:3000'); // Home router host
+
+  const probe = async (base: string): Promise<string> => {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 900);
+    try {
+      const res = await fetch(`${base}/api/health`, { signal: controller.signal });
+      if (!res.ok) throw new Error('not ok');
+      const data = (await res.json()) as { ok?: boolean };
+      if (!data.ok) throw new Error('bad health');
+      return base;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  try {
+    return await Promise.any([...candidates].map((c) => probe(c)));
+  } catch {
+    return null;
+  }
+}
 
 export function normalizeRoomCode(raw: string): string {
   return raw
@@ -72,10 +149,12 @@ export class CoopNetClient {
   private pendingOnOpen: (() => void)[] = [];
   private pendingOnFail: (() => void)[] = [];
   private isAutoRejoining = false;
-  private transport: 'none' | 'ws' | 'http' = 'none';
+  private transport: 'none' | 'ws' | 'http' | 'p2p_host' | 'p2p_guest' = 'none';
   private preferHttp = false;
   private lastHttpPose: Record<string, unknown> | null = null;
   private requestEpoch = 0;
+  private offlineHost: OfflineP2PHost | null = null;
+  private offlineGuest: OfflineP2PGuest | null = null;
 
   constructor(callbacks: NetCallbacks) {
     this.cb = callbacks;
@@ -86,11 +165,20 @@ export class CoopNetClient {
   }
 
   get isConnected(): boolean {
+    if ((this.transport === 'p2p_host' || this.transport === 'p2p_guest') && this.roomCode) {
+      return true;
+    }
     if (this.transport === 'http' && this.roomCode) return true;
     return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
   }
 
+  get isOfflineMode(): boolean {
+    return this.transport === 'p2p_host' || this.transport === 'p2p_guest';
+  }
+
   private serverBaseUrl(): string {
+    const override = getServerUrlOverride();
+    if (override) return override;
     const raw = String(import.meta.env.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
     if (raw && /^https?:\/\//i.test(raw)) {
       return raw;
@@ -489,6 +577,14 @@ export class CoopNetClient {
   }
 
   private sendRaw(payload: Record<string, unknown>): void {
+    if (this.transport === 'p2p_host' && this.offlineHost) {
+      this.offlineHost.handleHostMessage(payload);
+      return;
+    }
+    if (this.transport === 'p2p_guest' && this.offlineGuest) {
+      this.offlineGuest.send(payload);
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
         this.ws.send(JSON.stringify(payload));
@@ -607,6 +703,79 @@ export class CoopNetClient {
     );
   }
 
+  async startOfflineHost(name: string): Promise<string> {
+    this.leaveRoom();
+    this.closedByUser = false;
+    this.playerName = name.trim() || 'مول الحانوت';
+    const host = new OfflineP2PHost(this.playerName, {
+      onLocal: (msg) => {
+        if (this.offlineHost !== host) return;
+        this.dispatchMessage(msg);
+      },
+      onReady: () => {
+        if (this.offlineHost !== host) return;
+        this.transport = 'p2p_host';
+        this.roomCode = 'LOCAL';
+        this.cb.onConnectionChange?.(true);
+      },
+      onDisconnect: () => {
+        if (this.offlineHost !== host) return;
+        this.cb.onConnectionChange?.(false);
+      },
+      onFailed: (msg) => {
+        if (this.offlineHost !== host) return;
+        this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+      },
+    });
+    this.offlineHost = host;
+    this.transport = 'p2p_host';
+    return host.createOfferCode();
+  }
+
+  async acceptOfflineAnswer(answerCode: string): Promise<void> {
+    if (!this.offlineHost) {
+      throw new Error('صاوب كود الأوفلاين (Host) بعدا!');
+    }
+    await this.offlineHost.acceptAnswerCode(answerCode);
+  }
+
+  async joinOfflineOffer(offerCode: string, name: string): Promise<string> {
+    this.leaveRoom();
+    this.closedByUser = false;
+    this.playerName = name.trim() || 'صاحبي';
+    const guest = new OfflineP2PGuest(this.playerName, {
+      onMessage: (msg) => {
+        if (this.offlineGuest !== guest) return;
+        this.dispatchMessage(msg);
+      },
+      onDisconnect: () => {
+        if (this.offlineGuest !== guest) return;
+        this.cb.onConnectionChange?.(false);
+      },
+      onFailed: (msg) => {
+        if (this.offlineGuest !== guest) return;
+        this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+      },
+    });
+    this.offlineGuest = guest;
+    this.transport = 'p2p_guest';
+    this.roomCode = 'LOCAL';
+    return guest.createAnswerFromOffer(offerCode);
+  }
+
+  cancelOfflineSetup(): void {
+    const h = this.offlineHost;
+    const g = this.offlineGuest;
+    this.offlineHost = null;
+    this.offlineGuest = null;
+    h?.close();
+    g?.close();
+    if (this.transport === 'p2p_host' || this.transport === 'p2p_guest') {
+      this.transport = 'none';
+      this.roomCode = null;
+    }
+  }
+
   leaveRoom(): void {
     this.closedByUser = true;
     this.isAutoRejoining = false;
@@ -614,8 +783,13 @@ export class CoopNetClient {
     this.clearConnectTimeout();
     this.clearRoomAckTimeout();
     this.stopHttpPolling();
+    const h = this.offlineHost;
+    const g = this.offlineGuest;
+    this.offlineHost = null;
+    this.offlineGuest = null;
     const prevCode = this.roomCode;
     const wasHttp = this.transport === 'http';
+    const wasGuest = this.transport === 'p2p_guest';
     this.roomCode = null;
     this.playerId = null;
     this.transport = 'none';
@@ -626,6 +800,11 @@ export class CoopNetClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (wasGuest && g) {
+      g.send({ type: 'room:leave' });
+    }
+    h?.close();
+    g?.close();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'room:leave' }));
     } else if (wasHttp && prevCode) {

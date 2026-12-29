@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
@@ -299,15 +300,11 @@ function sanitizeCode(raw: unknown): string {
 }
 
 function genCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  for (let attempt = 0; attempt < 120; attempt++) {
-    let code = '';
-    for (let i = 0; i < 4; i++) {
-      code += chars[Math.floor(Math.random() * chars.length)];
-    }
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const code = String(100000 + crypto.randomInt(900000));
     if (!rooms.has(code)) return code;
   }
-  return crypto.randomBytes(2).toString('hex').toUpperCase();
+  return String(100000 + (Date.now() % 900000));
 }
 
 function genMoroccanPhone(existingPhones: string[]): string {
@@ -980,7 +977,7 @@ function handleRoomMessage(
     };
     const pose = {
       playerId: player.id,
-      x: safeNum(msg.x, 0, -10, 40),
+      x: safeNum(msg.x, 0, -10, 50),
       y: safeNum(msg.y, 1.62, 0.4, 3),
       z: safeNum(msg.z, 0, -12, 12),
       yaw: safeNum(msg.yaw, 0, -100, 100),
@@ -1433,6 +1430,20 @@ async function startServer(): Promise<void> {
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, rooms: rooms.size });
+  });
+
+  app.get('/api/lan-info', (_req, res) => {
+    const nets = os.networkInterfaces();
+    const urls: string[] = [];
+    for (const entries of Object.values(nets)) {
+      if (!entries) continue;
+      for (const info of entries) {
+        if (info.family === 'IPv4' && !info.internal) {
+          urls.push(`http://${info.address}:${PORT}`);
+        }
+      }
+    }
+    res.json({ ok: true, port: PORT, urls });
   });
 
   // HTTP fallback endpoints backed by the exact same authoritative Room state as /ws
