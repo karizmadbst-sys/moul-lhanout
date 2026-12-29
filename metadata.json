@@ -1,0 +1,8 @@
+{
+  "name": "Moul Lhanout • مول الحانوت",
+  "description": "Sir 7anout mghribi f 3D! T-mcha west l-7anot, jib l-klyan dakchi li bghaw (Atay, Khobz, Danone, Zit...), w rje3 lihom s-serf s7i7.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

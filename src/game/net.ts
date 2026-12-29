@@ -1,0 +1,737 @@
+import type {
+  CoopRoomState,
+  PlayerLocation,
+  PlayerPosePayload,
+  SyncGameState,
+  ToastType,
+} from './data';
+
+export interface NetCallbacks {
+  onJoined?: (playerId: string, room: CoopRoomState, state: SyncGameState) => void;
+  onRoomUpdate?: (room: CoopRoomState) => void;
+  onGameState?: (state: SyncGameState) => void;
+  onPeerPose?: (pose: PlayerPosePayload) => void;
+  onToast?: (message: string, type: ToastType) => void;
+  onSound?: (sound: string) => void;
+  onDeliverAck?: (ok: boolean, accepted: string[]) => void;
+  onPickStockAck?: (ok: boolean, productId: string) => void;
+  onRoomRestarted?: () => void;
+  onDrawerResult?: (res: { ok: boolean; close?: boolean; feedback?: string }) => void;
+  onRtcSignal?: (fromId: string, signal: unknown) => void;
+  onCallRinging?: (info: { toId: string; toName: string; toPhone: string }) => void;
+  onCallIncoming?: (info: { fromId: string; fromName: string; fromPhone: string }) => void;
+  onCallAccepted?: (info: { peerId: string; peerName: string; peerPhone: string; startedAt: number }) => void;
+  onCallDeclined?: (reason: string) => void;
+  onCallEnded?: (byName?: string) => void;
+  onError?: (message: string, errorCode?: string) => void;
+  onConnectionChange?: (connected: boolean) => void;
+}
+
+const SESSION_KEY = 'moul_lhanout_session_id';
+const WS_CONNECT_TIMEOUT_MS = 2500;
+const WS_ROOM_ACK_TIMEOUT_MS = 3500;
+const HTTP_TIMEOUT_MS = 6500;
+const HTTP_POLL_MS = 220;
+
+export function normalizeRoomCode(raw: string): string {
+  return raw
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 6);
+}
+
+function getSessionId(): string {
+  try {
+    let id = sessionStorage.getItem(SESSION_KEY);
+    if (!id) {
+      id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem(SESSION_KEY, id);
+    }
+    return id;
+  } catch {
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
+export class CoopNetClient {
+  private ws: WebSocket | null = null;
+  private cb: NetCallbacks;
+  private sessionId = getSessionId();
+  private playerId: string | null = null;
+  private roomCode: string | null = null;
+  private playerName = 'مول الحانوت';
+  private closedByUser = false;
+  private reconnectTimer: number | null = null;
+  private connectTimeoutId: number | null = null;
+  private roomAckTimeoutId: number | null = null;
+  private pendingRoomFallback: (() => void) | null = null;
+  private pollTimerId: number | null = null;
+  private pollInFlight = false;
+  private pendingOnOpen: (() => void)[] = [];
+  private pendingOnFail: (() => void)[] = [];
+  private isAutoRejoining = false;
+  private transport: 'none' | 'ws' | 'http' = 'none';
+  private preferHttp = false;
+  private lastHttpPose: Record<string, unknown> | null = null;
+  private requestEpoch = 0;
+
+  constructor(callbacks: NetCallbacks) {
+    this.cb = callbacks;
+  }
+
+  get myId(): string | null {
+    return this.playerId;
+  }
+
+  get isConnected(): boolean {
+    if (this.transport === 'http' && this.roomCode) return true;
+    return Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+  }
+
+  private wsUrl(): string {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/ws`;
+  }
+
+  private apiUrl(path: string): string {
+    return `${window.location.origin}${path}`;
+  }
+
+  private clearConnectTimeout(): void {
+    if (this.connectTimeoutId !== null) {
+      window.clearTimeout(this.connectTimeoutId);
+      this.connectTimeoutId = null;
+    }
+  }
+
+  private clearRoomAckTimeout(): void {
+    if (this.roomAckTimeoutId !== null) {
+      window.clearTimeout(this.roomAckTimeoutId);
+      this.roomAckTimeoutId = null;
+    }
+    this.pendingRoomFallback = null;
+  }
+
+  private async fetchJsonWithTimeout(
+    url: string,
+    options: RequestInit,
+    timeoutMs = HTTP_TIMEOUT_MS,
+  ): Promise<{ res: Response; data: Record<string, unknown> }> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      const data = (await res.json()) as Record<string, unknown>;
+      return { res, data };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  private stopHttpPolling(): void {
+    if (this.pollTimerId !== null) {
+      window.clearTimeout(this.pollTimerId);
+      this.pollTimerId = null;
+    }
+    this.pollInFlight = false;
+  }
+
+  private startHttpPolling(): void {
+    this.stopHttpPolling();
+    const tick = async () => {
+      if (this.closedByUser || this.transport !== 'http' || !this.roomCode) return;
+      if (this.pollInFlight) {
+        this.pollTimerId = window.setTimeout(() => void tick(), HTTP_POLL_MS);
+        return;
+      }
+      this.pollInFlight = true;
+      const code = this.roomCode;
+      const epoch = this.requestEpoch;
+      const poseToSend = this.lastHttpPose;
+      this.lastHttpPose = null;
+      try {
+        const res = await fetch(this.apiUrl(`/api/rooms/${encodeURIComponent(code)}/sync`), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: this.sessionId,
+            ...(poseToSend ? { pose: poseToSend } : {}),
+          }),
+        });
+        if (epoch !== this.requestEpoch || this.closedByUser || this.transport !== 'http') return;
+        const data = (await res.json()) as Record<string, unknown>;
+        if (!res.ok || !data.ok) {
+          if (data.errorCode === 'ROOM_NOT_FOUND') {
+            this.stopHttpPolling();
+            this.roomCode = null;
+            this.playerId = null;
+            this.transport = 'none';
+            this.cb.onConnectionChange?.(false);
+            this.cb.onError?.(
+              String(data.message || 'هاد الكود ما كاينش! تأكد من الكود.'),
+              'ROOM_NOT_FOUND',
+            );
+            return;
+          }
+        } else {
+          if (Array.isArray(data.events)) {
+            for (const ev of data.events) {
+              if (ev && typeof ev === 'object') {
+                this.dispatchMessage(ev as Record<string, unknown>);
+              }
+            }
+          }
+          if (data.room) {
+            this.cb.onRoomUpdate?.(data.room as CoopRoomState);
+          }
+          if (data.state) {
+            this.cb.onGameState?.(data.state as SyncGameState);
+          }
+          if (data.peerPose && typeof data.peerPose === 'object') {
+            this.cb.onPeerPose?.(data.peerPose as PlayerPosePayload);
+          }
+          this.cb.onConnectionChange?.(true);
+        }
+      } catch {
+        this.cb.onConnectionChange?.(false);
+      } finally {
+        this.pollInFlight = false;
+        if (!this.closedByUser && this.transport === 'http' && this.roomCode) {
+          const delay = document.hidden ? 900 : HTTP_POLL_MS;
+          this.pollTimerId = window.setTimeout(() => void tick(), delay);
+        }
+      }
+    };
+    this.pollTimerId = window.setTimeout(() => void tick(), HTTP_POLL_MS);
+  }
+
+  private dispatchMessage(msg: Record<string, unknown>): void {
+    const type = String(msg.type || '');
+    if (type === 'room:joined') {
+      this.clearRoomAckTimeout();
+      this.isAutoRejoining = false;
+      this.playerId = String(msg.playerId || '');
+      const room = msg.room as CoopRoomState;
+      const state = msg.state as SyncGameState;
+      this.roomCode = room.code;
+      this.cb.onJoined?.(this.playerId, room, state);
+    } else if (type === 'room:update') {
+      this.cb.onRoomUpdate?.(msg.room as CoopRoomState);
+    } else if (type === 'room:error') {
+      this.clearRoomAckTimeout();
+      const errorCode = msg.errorCode ? String(msg.errorCode) : undefined;
+      if (this.isAutoRejoining || errorCode === 'ROOM_NOT_FOUND') {
+        this.isAutoRejoining = false;
+        this.roomCode = null;
+        this.playerId = null;
+        this.transport = 'none';
+        this.stopHttpPolling();
+      }
+      this.cb.onError?.(String(msg.message || 'وقع مشكل فالاتصال'), errorCode);
+    } else if (type === 'game:state') {
+      this.cb.onGameState?.(msg.state as SyncGameState);
+    } else if (type === 'peer:pose') {
+      this.cb.onPeerPose?.(msg.pose as PlayerPosePayload);
+    } else if (type === 'game:toast') {
+      this.cb.onToast?.(
+        String(msg.message || ''),
+        (msg.toastType as ToastType) || 'info',
+      );
+    } else if (type === 'game:sound') {
+      this.cb.onSound?.(String(msg.sound || ''));
+    } else if (type === 'action:deliver_ack') {
+      this.cb.onDeliverAck?.(
+        Boolean(msg.ok),
+        Array.isArray(msg.accepted) ? msg.accepted.map(String) : [],
+      );
+    } else if (type === 'action:pick_stock_ack') {
+      this.cb.onPickStockAck?.(Boolean(msg.ok), String(msg.productId || ''));
+    } else if (type === 'room:restarted') {
+      this.cb.onRoomRestarted?.();
+    } else if (type === 'drawer:result') {
+      this.cb.onDrawerResult?.({
+        ok: Boolean(msg.ok),
+        close: Boolean(msg.close),
+        feedback: msg.feedback ? String(msg.feedback) : undefined,
+      });
+    } else if (type === 'rtc:signal') {
+      this.cb.onRtcSignal?.(String(msg.fromId || ''), msg.signal);
+    } else if (type === 'call:ringing') {
+      this.cb.onCallRinging?.({
+        toId: String(msg.toId || ''),
+        toName: String(msg.toName || 'صاحبي'),
+        toPhone: String(msg.toPhone || ''),
+      });
+    } else if (type === 'call:incoming') {
+      this.cb.onCallIncoming?.({
+        fromId: String(msg.fromId || ''),
+        fromName: String(msg.fromName || 'صاحبي'),
+        fromPhone: String(msg.fromPhone || ''),
+      });
+    } else if (type === 'call:accepted') {
+      this.cb.onCallAccepted?.({
+        peerId: String(msg.peerId || ''),
+        peerName: String(msg.peerName || 'صاحبي'),
+        peerPhone: String(msg.peerPhone || ''),
+        startedAt: Number(msg.startedAt) || Date.now(),
+      });
+    } else if (type === 'call:declined') {
+      this.cb.onCallDeclined?.(String(msg.reason || 'تقطعت المكالمة.'));
+    } else if (type === 'call:ended') {
+      this.cb.onCallEnded?.(msg.byName ? String(msg.byName) : undefined);
+    }
+  }
+
+  private failPendingSocket(): void {
+    this.clearConnectTimeout();
+    this.pendingOnOpen = [];
+    const failQueue = [...this.pendingOnFail];
+    this.pendingOnFail = [];
+    for (const fn of failQueue) fn();
+  }
+
+  private ensureSocket(onOpen?: () => void, onFail?: () => void): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.transport = 'ws';
+      onOpen?.();
+      return;
+    }
+    if (onOpen) this.pendingOnOpen.push(onOpen);
+    if (onFail) this.pendingOnFail.push(onFail);
+    if (this.ws && this.ws.readyState === WebSocket.CONNECTING) {
+      return;
+    }
+
+    this.closedByUser = false;
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(this.wsUrl());
+    } catch {
+      this.preferHttp = true;
+      this.failPendingSocket();
+      return;
+    }
+    this.ws = socket;
+
+    this.clearConnectTimeout();
+    this.connectTimeoutId = window.setTimeout(() => {
+      if (this.ws === socket && socket.readyState === WebSocket.CONNECTING) {
+        this.ws = null;
+        this.preferHttp = true;
+        try {
+          socket.close();
+        } catch {
+          // Ignore close error on timed-out socket
+        }
+        this.failPendingSocket();
+      }
+    }, WS_CONNECT_TIMEOUT_MS);
+
+    socket.onopen = () => {
+      if (this.ws !== socket) return;
+      this.clearConnectTimeout();
+      this.stopHttpPolling();
+      this.transport = 'ws';
+      this.preferHttp = false;
+      this.pendingOnFail = [];
+      this.cb.onConnectionChange?.(true);
+      const queue = [...this.pendingOnOpen];
+      this.pendingOnOpen = [];
+      for (const fn of queue) fn();
+      // Auto-rejoin room if reconnecting after a dropped mobile connection
+      if (this.roomCode && queue.length === 0) {
+        this.isAutoRejoining = true;
+        this.sendRaw({
+          type: 'room:join',
+          code: this.roomCode,
+          name: this.playerName,
+          sessionId: this.sessionId,
+        });
+      }
+    };
+
+    socket.onmessage = (ev) => {
+      if (this.ws !== socket) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      this.dispatchMessage(msg);
+    };
+
+    socket.onclose = () => {
+      if (this.ws !== socket) return;
+      this.clearConnectTimeout();
+      this.ws = null;
+      const hadPending = this.pendingOnFail.length > 0;
+      if (hadPending) {
+        this.preferHttp = true;
+        this.failPendingSocket();
+        return;
+      }
+      if (this.pendingRoomFallback) {
+        const fallback = this.pendingRoomFallback;
+        this.clearRoomAckTimeout();
+        this.preferHttp = true;
+        fallback();
+        return;
+      }
+      this.cb.onConnectionChange?.(false);
+      if (!this.closedByUser && this.roomCode) {
+        // Immediately switch to HTTP polling if WS drops so active play never freezes
+        if (this.transport === 'ws') {
+          this.transport = 'http';
+          this.startHttpPolling();
+        }
+        if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null;
+          if (!this.closedByUser && this.roomCode && !this.preferHttp) {
+            this.ensureSocket();
+          }
+        }, 2400);
+      }
+    };
+
+    socket.onerror = () => {
+      if (this.ws !== socket) return;
+      // onclose fires right after, or timeout triggers HTTP fallback cleanly
+    };
+  }
+
+  private async httpCreateRoom(name: string, epoch: number): Promise<void> {
+    this.clearRoomAckTimeout();
+    this.stopHttpPolling();
+    try {
+      const { res, data } = await this.fetchJsonWithTimeout(this.apiUrl('/api/rooms'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          sessionId: this.sessionId,
+        }),
+      });
+      if (epoch !== this.requestEpoch) return;
+      if (!res.ok || !data.ok || !data.room) {
+        this.cb.onError?.(
+          String(data.message || 'ما قدرناش نصاوبو البيت. عاود جرب.'),
+          String(data.errorCode || 'CREATE_FAILED'),
+        );
+        return;
+      }
+      this.transport = 'http';
+      this.closedByUser = false;
+      this.isAutoRejoining = false;
+      this.playerId = String(data.playerId || '');
+      const room = data.room as CoopRoomState;
+      const state = data.state as SyncGameState;
+      this.roomCode = room.code;
+      this.cb.onConnectionChange?.(true);
+      this.cb.onJoined?.(this.playerId, room, state);
+      this.startHttpPolling();
+    } catch {
+      if (epoch !== this.requestEpoch) return;
+      this.cb.onError?.('ما قدرناش نتصلو بالسيرفر. تأكد من الإنترنت وعاود جرب.', 'CONNECT_ERROR');
+    }
+  }
+
+  private async httpJoinRoom(code: string, name: string, epoch: number): Promise<void> {
+    this.clearRoomAckTimeout();
+    this.stopHttpPolling();
+    try {
+      const { res, data } = await this.fetchJsonWithTimeout(
+        this.apiUrl(`/api/rooms/${encodeURIComponent(code)}/join`),
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name,
+            sessionId: this.sessionId,
+          }),
+        },
+      );
+      if (epoch !== this.requestEpoch) return;
+      if (!res.ok || !data.ok || !data.room) {
+        this.cb.onError?.(
+          String(data.message || 'هاد الكود ما كاينش! تأكد من الكود.'),
+          String(data.errorCode || 'JOIN_FAILED'),
+        );
+        return;
+      }
+      this.transport = 'http';
+      this.closedByUser = false;
+      this.isAutoRejoining = false;
+      this.playerId = String(data.playerId || '');
+      const room = data.room as CoopRoomState;
+      const state = data.state as SyncGameState;
+      this.roomCode = room.code;
+      this.cb.onConnectionChange?.(true);
+      this.cb.onJoined?.(this.playerId, room, state);
+      this.startHttpPolling();
+    } catch {
+      if (epoch !== this.requestEpoch) return;
+      this.cb.onError?.('ما قدرناش نتصلو بالسيرفر. تأكد من الإنترنت وعاود جرب.', 'CONNECT_ERROR');
+    }
+  }
+
+  private sendRaw(payload: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify(payload));
+        return;
+      } catch {
+        // Fall through to HTTP fallback if socket broke mid-send
+      }
+    }
+    if (this.transport === 'http' && this.roomCode) {
+      const type = String(payload.type || '');
+      if (type === 'player:pose') {
+        const { type: _t, ...poseFields } = payload;
+        void _t;
+        this.lastHttpPose = poseFields;
+        return;
+      }
+      const code = this.roomCode;
+      const epoch = this.requestEpoch;
+      void fetch(this.apiUrl(`/api/rooms/${encodeURIComponent(code)}/action`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          sessionId: this.sessionId,
+        }),
+      })
+        .then(async (res) => {
+          if (epoch !== this.requestEpoch || this.closedByUser) return;
+          const data = (await res.json()) as Record<string, unknown>;
+          if (Array.isArray(data.events)) {
+            for (const ev of data.events) {
+              if (ev && typeof ev === 'object') {
+                this.dispatchMessage(ev as Record<string, unknown>);
+              }
+            }
+          }
+          if (data.room) {
+            this.cb.onRoomUpdate?.(data.room as CoopRoomState);
+          }
+          if (data.state) {
+            this.cb.onGameState?.(data.state as SyncGameState);
+          }
+        })
+        .catch(() => {
+          // Next sync poll will recover automatically
+        });
+    }
+  }
+
+  private armRoomAckFallback(epoch: number, fallback: () => void): void {
+    this.clearRoomAckTimeout();
+    this.pendingRoomFallback = fallback;
+    this.roomAckTimeoutId = window.setTimeout(() => {
+      if (epoch !== this.requestEpoch || this.closedByUser) return;
+      this.clearRoomAckTimeout();
+      this.preferHttp = true;
+      fallback();
+    }, WS_ROOM_ACK_TIMEOUT_MS);
+  }
+
+  createRoom(name: string): void {
+    this.playerName = name.trim() || 'مول الحانوت';
+    this.isAutoRejoining = false;
+    this.closedByUser = false;
+    this.clearRoomAckTimeout();
+    const epoch = ++this.requestEpoch;
+    const fallback = () => {
+      if (epoch !== this.requestEpoch) return;
+      void this.httpCreateRoom(this.playerName, epoch);
+    };
+    if (this.preferHttp) {
+      fallback();
+      return;
+    }
+    this.ensureSocket(
+      () => {
+        if (epoch !== this.requestEpoch) return;
+        this.armRoomAckFallback(epoch, fallback);
+        this.sendRaw({
+          type: 'room:create',
+          name: this.playerName,
+          sessionId: this.sessionId,
+        });
+      },
+      fallback,
+    );
+  }
+
+  joinRoom(code: string, name: string): void {
+    const clean = normalizeRoomCode(code);
+    this.playerName = name.trim() || 'صاحبي';
+    this.isAutoRejoining = false;
+    this.closedByUser = false;
+    this.clearRoomAckTimeout();
+    const epoch = ++this.requestEpoch;
+    const fallback = () => {
+      if (epoch !== this.requestEpoch) return;
+      void this.httpJoinRoom(clean, this.playerName, epoch);
+    };
+    if (this.preferHttp) {
+      fallback();
+      return;
+    }
+    this.ensureSocket(
+      () => {
+        if (epoch !== this.requestEpoch) return;
+        this.armRoomAckFallback(epoch, fallback);
+        this.sendRaw({
+          type: 'room:join',
+          code: clean,
+          name: this.playerName,
+          sessionId: this.sessionId,
+        });
+      },
+      fallback,
+    );
+  }
+
+  leaveRoom(): void {
+    this.closedByUser = true;
+    this.isAutoRejoining = false;
+    this.requestEpoch++;
+    this.clearConnectTimeout();
+    this.clearRoomAckTimeout();
+    this.stopHttpPolling();
+    const prevCode = this.roomCode;
+    const wasHttp = this.transport === 'http';
+    this.roomCode = null;
+    this.playerId = null;
+    this.transport = 'none';
+    this.lastHttpPose = null;
+    this.pendingOnOpen = [];
+    this.pendingOnFail = [];
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'room:leave' }));
+    } else if (wasHttp && prevCode) {
+      void fetch(this.apiUrl(`/api/rooms/${encodeURIComponent(prevCode)}/leave`), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: this.sessionId }),
+      }).catch(() => {});
+    }
+    const s = this.ws;
+    this.ws = null;
+    s?.close();
+  }
+
+  startGame(): void {
+    this.sendRaw({ type: 'room:start' });
+  }
+
+  restartGame(): void {
+    this.sendRaw({ type: 'room:restart' });
+  }
+
+  swapRoles(): void {
+    this.sendRaw({ type: 'room:swap_roles' });
+  }
+
+  sendPose(pose: {
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    pitch: number;
+    location: PlayerLocation;
+    carried: string[];
+    moving: boolean;
+  }): void {
+    this.sendRaw({ type: 'player:pose', ...pose });
+  }
+
+  deliverItems(items: string[]): void {
+    this.sendRaw({ type: 'action:deliver', items });
+  }
+
+  submitChange(given: number): void {
+    this.sendRaw({ type: 'action:submit_change', given });
+  }
+
+  toggleShutter(): void {
+    this.sendRaw({ type: 'action:toggle_shutter' });
+  }
+
+  goToSleep(): void {
+    this.sendRaw({ type: 'action:sleep' });
+  }
+
+  stopAlarm(): void {
+    this.sendRaw({ type: 'action:stop_alarm' });
+  }
+
+  startNextDay(): void {
+    this.sendRaw({ type: 'action:next_day' });
+  }
+
+  pickStock(productId: string): void {
+    this.sendRaw({ type: 'action:pick_stock', productId });
+  }
+
+  returnStock(productId: string): void {
+    this.sendRaw({ type: 'action:return_stock', productId });
+  }
+
+  weighStock(productId: string, extraKg: number): void {
+    this.sendRaw({ type: 'action:weigh_stock', productId, extraKg });
+  }
+
+  orderStock(items: Record<string, number>): void {
+    this.sendRaw({ type: 'action:order_stock', items });
+  }
+
+  deliveryArrived(): void {
+    this.sendRaw({ type: 'action:delivery_arrived' });
+  }
+
+  unloadDelivery(): void {
+    this.sendRaw({ type: 'action:unload_delivery' });
+  }
+
+  deliveryLeft(): void {
+    this.sendRaw({ type: 'action:delivery_left' });
+  }
+
+  sendVoiceState(muted: boolean, speaking: boolean): void {
+    this.sendRaw({ type: 'voice:state', muted, speaking });
+  }
+
+  sendRtcSignal(signal: unknown): void {
+    this.sendRaw({ type: 'rtc:signal', signal });
+  }
+
+  callInvite(): void {
+    this.sendRaw({ type: 'call:invite' });
+  }
+
+  callAccept(): void {
+    this.sendRaw({ type: 'call:accept' });
+  }
+
+  callDecline(): void {
+    this.sendRaw({ type: 'call:decline' });
+  }
+
+  callEnd(): void {
+    this.sendRaw({ type: 'call:end' });
+  }
+
+  dispose(): void {
+    this.leaveRoom();
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "مول الحانوت",
+  "short_name": "مول الحانوت",
+  "description": "لعبة حانوت مغربي ثلاثية الأبعاد — خدمة بالعرض وبجودة Full HD",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0a2118",
+  "theme_color": "#0d3123",
+  "lang": "ar",
+  "dir": "rtl"
+}
