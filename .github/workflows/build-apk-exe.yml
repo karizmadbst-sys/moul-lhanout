@@ -178,6 +178,28 @@ public class MainActivity extends BridgeActivity {
               fs.writeFileSync(icBgPath, icBg, "utf8");
             }
           '
+          if [ ! -d "build-resources/android" ] && [ -f "public/icons/icon-512.png" ]; then
+            if command -v magick >/dev/null 2>&1; then
+              IM_CMD="magick"
+            elif command -v convert >/dev/null 2>&1; then
+              IM_CMD="convert"
+            else
+              sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick || true
+              IM_CMD="$(command -v magick || command -v convert || true)"
+            fi
+            if [ -n "$IM_CMD" ]; then
+              for spec in "mdpi:48:108" "hdpi:72:162" "xhdpi:96:216" "xxhdpi:144:324" "xxxhdpi:192:432"; do
+                IFS=":" read -r d sz fg <<< "$spec"
+                dir="android/app/src/main/res/mipmap-$d"
+                mkdir -p "$dir"
+                "$IM_CMD" public/icons/icon-512.png -resize "${sz}x${sz}" "$dir/ic_launcher.png"
+                "$IM_CMD" public/icons/icon-512.png -resize "${sz}x${sz}" "$dir/ic_launcher_round.png"
+                "$IM_CMD" -size "${fg}x${fg}" xc:"#0d3123" \
+                  \( public/icons/icon-512.png -resize "$((fg * 68 / 100))x$((fg * 68 / 100))" \) \
+                  -gravity center -composite "$dir/ic_launcher_foreground.png"
+              done
+            fi
+          fi
           npx cap sync android
 
       - name: Build debug APK
