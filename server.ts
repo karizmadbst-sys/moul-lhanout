@@ -218,9 +218,14 @@ interface RoomPlayer {
   phoneNumber: string;
   ws: WebSocket | null;
   lastSeenAt: number;
+  disconnectedAt: number | null;
   eventQueue: unknown[];
   lastPose: Record<string, unknown> | null;
+  lastPoseSeq: number;
+  lastPoseTs: number;
 }
+
+const RECONNECT_GRACE_MS = Math.max(1000, Number(process.env.RECONNECT_GRACE_MS || 45_000));
 
 interface RoomCallState {
   callerId: string;
@@ -333,23 +338,9 @@ function detachWsFromRoom(ws: WebSocket): void {
   wsMeta.delete(ws);
   const oldRoom = rooms.get(meta.roomCode);
   if (!oldRoom) return;
-  const idx = oldRoom.players.findIndex((p) => p.id === meta.playerId);
-  if (idx === -1) return;
-  const leaving = oldRoom.players[idx];
-  if (leaving.ws !== ws) return;
-  oldRoom.players.splice(idx, 1);
-  if (oldRoom.activeCall && (oldRoom.activeCall.callerId === leaving.id || oldRoom.activeCall.calleeId === leaving.id)) {
-    endRoomCall(oldRoom, leaving.name);
-  }
-  if (oldRoom.players.length > 0) {
-    const remaining = oldRoom.players[0];
-    remaining.isHost = true;
-    remaining.role = 'cashier';
-    emitRoomState(oldRoom);
-    emitToast(oldRoom, `${leaving.name} خرج من الحانوت. وليتي نتا أمين الصندوق.`, 'warn');
-  } else {
-    rooms.delete(oldRoom.code);
-  }
+  const leaving = oldRoom.players.find((p) => p.id === meta.playerId);
+  if (!leaving || leaving.ws !== ws) return;
+  removePlayerFromRoom(oldRoom, leaving, 'left');
 }
 
 function sendToPlayer(player: RoomPlayer, payload: unknown): void {
@@ -616,8 +607,11 @@ function createRoom(hostName: string, sessionId: string, ws: WebSocket | null): 
     phoneNumber: genMoroccanPhone([]),
     ws,
     lastSeenAt: now,
+    disconnectedAt: null,
     eventQueue: [],
     lastPose: null,
+    lastPoseSeq: 0,
+    lastPoseTs: 0,
   };
   const room: Room = {
     code,
@@ -661,6 +655,7 @@ function createRoom(hostName: string, sessionId: string, ws: WebSocket | null): 
 function disconnectPlayer(room: Room, player: RoomPlayer): void {
   if (!player.connected) return;
   player.connected = false;
+  player.disconnectedAt = Date.now();
   player.ws = null;
   player.voiceSpeaking = false;
   if (room.activeCall && (room.activeCall.callerId === player.id || room.activeCall.calleeId === player.id)) {
@@ -686,17 +681,25 @@ setInterval(() => {
     const dt = Math.min(0.5, Math.max(0.05, (now - room.lastTick) / 1000));
     room.lastTick = now;
 
-    // Expire HTTP-polled players that stopped syncing for >12 seconds
-    for (const p of room.players) {
-      if (p.connected && !p.ws && now - p.lastSeenAt > 12_000) {
+    // Expire HTTP-polled players that stopped syncing for >22 seconds (mobile background tolerance)
+    for (const p of [...room.players]) {
+      if (p.connected && !p.ws && now - p.lastSeenAt > 22_000) {
         disconnectPlayer(room, p);
       }
     }
 
+    // Permanently remove players whose reconnection grace period expired
+    for (const p of [...room.players]) {
+      if (!p.connected && p.disconnectedAt !== null && now - p.disconnectedAt >= RECONNECT_GRACE_MS) {
+        removePlayerFromRoom(room, p, 'timeout');
+      }
+    }
+    if (!rooms.has(code)) continue;
+
     const anyConnected = room.players.some((p) => p.connected);
     if (!anyConnected) {
       if (room.emptyAt === null) room.emptyAt = now;
-      if (now - room.emptyAt > 60_000) {
+      if (now - room.emptyAt > 180_000) {
         rooms.delete(code);
       }
       continue;
@@ -855,6 +858,7 @@ function joinOrReconnectRoom(
       wsMeta.set(ws, { roomCode: room.code, playerId: existing.id });
     }
     existing.connected = true;
+    existing.disconnectedAt = null;
     existing.lastSeenAt = now;
     existing.name = sanitizeName(nameRaw || existing.name);
     emitRoomState(room);
@@ -888,8 +892,11 @@ function joinOrReconnectRoom(
     phoneNumber: genMoroccanPhone(room.players.map((p) => p.phoneNumber)),
     ws,
     lastSeenAt: now,
+    disconnectedAt: null,
     eventQueue: [],
     lastPose: null,
+    lastPoseSeq: 0,
+    lastPoseTs: 0,
   };
   room.players.push(guest);
   if (ws) {
@@ -900,17 +907,53 @@ function joinOrReconnectRoom(
   return { ok: true, room, player: guest };
 }
 
-function removePlayerFromRoom(room: Room, player: RoomPlayer): void {
+function removePlayerFromRoom(
+  room: Room,
+  player: RoomPlayer,
+  reason: 'left' | 'timeout' = 'left',
+): void {
+  const exists = room.players.some((p) => p.id === player.id);
+  if (!exists) return;
+
+  if (player.ws) {
+    wsMeta.delete(player.ws);
+    player.ws = null;
+  }
+  player.connected = false;
+  player.disconnectedAt = null;
+  player.voiceSpeaking = false;
+  player.lastPose = null;
+  player.lastPoseSeq = 0;
+  player.lastPoseTs = 0;
+
   if (room.activeCall && (room.activeCall.callerId === player.id || room.activeCall.calleeId === player.id)) {
     endRoomCall(room, player.name);
   }
   room.players = room.players.filter((p) => p.id !== player.id);
   if (room.players.length > 0) {
-    const remaining = room.players[0];
-    remaining.isHost = true;
-    remaining.role = 'cashier';
+    const nextHost = room.players.find((p) => p.connected) || room.players[0];
+    if (!room.players.some((p) => p.isHost && p.connected)) {
+      for (const p of room.players) {
+        p.isHost = p.id === nextHost.id;
+      }
+    }
+    if (!room.players.some((p) => p.role === 'cashier' && p.connected)) {
+      for (const p of room.players) {
+        p.role = p.id === nextHost.id ? 'cashier' : 'helper';
+      }
+    }
+    broadcast(room, {
+      type: 'player:removed',
+      playerId: player.id,
+      name: player.name,
+      reason,
+    });
     emitRoomState(room);
-    emitToast(room, `${player.name} خرج من الحانوت. وليتي نتا أمين الصندوق.`, 'warn');
+    const toastMsg =
+      reason === 'timeout'
+        ? `${player.name} ما رجعش وخرج من الحانوت.`
+        : `${player.name} خرج من الحانوت.`;
+    emitToast(room, toastMsg, 'warn');
   } else {
     rooms.delete(room.code);
   }
@@ -922,15 +965,20 @@ function handleRoomMessage(
   msg: Record<string, unknown>,
   ws: WebSocket | null,
 ): void {
-  const type = String(msg.type || '');
-  player.lastSeenAt = Date.now();
-  player.connected = true;
+  // Ignore messages from departed players or superseded WebSocket connections
+  if (!room.players.some((p) => p.id === player.id)) return;
+  if (ws && player.ws && player.ws !== ws) return;
 
+  const type = String(msg.type || '');
   if (type === 'room:leave') {
     if (ws) wsMeta.delete(ws);
-    removePlayerFromRoom(room, player);
+    removePlayerFromRoom(room, player, 'left');
     return;
   }
+
+  player.lastSeenAt = Date.now();
+  player.connected = true;
+  player.disconnectedAt = null;
 
   if (type === 'room:swap_roles') {
     if (room.players.length < 2) {
@@ -966,16 +1014,29 @@ function handleRoomMessage(
   }
 
   if (type === 'player:pose') {
+    const safeNum = (val: unknown, fallback: number, min: number, max: number): number => {
+      const n = Number(val);
+      return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+    };
+    const rawSeq = Number(msg.seq);
+    const seq = Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : 0;
+    const rawTs = Number(msg.ts);
+    const ts = Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now();
+    // Reject stale out-of-order packets while allowing client reload sequence resets
+    if (
+      seq > 0 &&
+      player.lastPoseSeq > 0 &&
+      seq <= player.lastPoseSeq &&
+      !(ts > player.lastPoseTs + 1500)
+    ) {
+      return;
+    }
     const loc: PlayerLocation = msg.location === 'home' ? 'home' : 'shop';
     if (player.location !== loc) {
       player.location = loc;
       emitRoomState(room);
     }
-    const safeNum = (val: unknown, fallback: number, min: number, max: number): number => {
-      const n = Number(val);
-      return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
-    };
-    const pose = {
+    const pose: Record<string, unknown> = {
       playerId: player.id,
       x: safeNum(msg.x, 0, -10, 50),
       y: safeNum(msg.y, 1.62, 0.4, 3),
@@ -990,7 +1051,16 @@ function handleRoomMessage(
             .slice(0, 3)
         : [],
       moving: Boolean(msg.moving),
+      ts,
+      vx: safeNum(msg.vx, 0, -10, 10),
+      vz: safeNum(msg.vz, 0, -10, 10),
+      speed: safeNum(msg.speed, 0, 0, 10),
     };
+    if (seq > 0) {
+      pose.seq = seq;
+      player.lastPoseSeq = seq;
+    }
+    player.lastPoseTs = ts;
     player.lastPose = pose;
     // Push directly only to WebSocket peers; HTTP peers read peer.lastPose on sync
     const poseMsg = JSON.stringify({ type: 'peer:pose', pose });
@@ -1414,7 +1484,9 @@ function handleRoomMessage(
 }
 
 async function startServer(): Promise<void> {
+  const startedAt = Date.now();
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '128kb' }));
 
   app.use('/api', (_req, res, next) => {
@@ -1429,7 +1501,12 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, rooms: rooms.size });
+    res.json({
+      ok: true,
+      rooms: rooms.size,
+      transport: 'ws+http',
+      uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+    });
   });
 
   app.get('/api/lan-info', (_req, res) => {
@@ -1444,6 +1521,11 @@ async function startServer(): Promise<void> {
       }
     }
     res.json({ ok: true, port: PORT, urls });
+  });
+
+  app.get('/api/rooms/:code/exists', (req, res) => {
+    const code = sanitizeCode(req.params.code);
+    res.json({ ok: true, exists: rooms.has(code) });
   });
 
   // HTTP fallback endpoints backed by the exact same authoritative Room state as /ws
@@ -1498,6 +1580,7 @@ async function startServer(): Promise<void> {
     player.lastSeenAt = Date.now();
     if (!player.connected) {
       player.connected = true;
+      player.disconnectedAt = null;
       emitRoomState(room);
     }
     if (body.pose && typeof body.pose === 'object') {
@@ -1673,6 +1756,9 @@ export class ErrorOverlay extends (globalThis.HTMLElement || class {}) {}
   wss.on('close', () => clearInterval(heartbeat));
 
   wss.on('connection', (ws: WebSocket) => {
+    // Disable Nagle's algorithm so small rapid movement frames flush immediately
+    const rawSock = (ws as unknown as { _socket?: { setNoDelay?: (on: boolean) => void } })._socket;
+    rawSock?.setNoDelay?.(true);
     aliveMap.set(ws, true);
     ws.on('pong', () => aliveMap.set(ws, true));
     ws.on('error', () => {
@@ -1687,6 +1773,17 @@ export class ErrorOverlay extends (globalThis.HTMLElement || class {}) {}
         return;
       }
       const type = String(msg.type || '');
+
+      if (type === 'ping') {
+        send(ws, { type: 'pong', ts: Date.now() });
+        const metaPing = wsMeta.get(ws);
+        if (metaPing) {
+          const r = rooms.get(metaPing.roomCode);
+          const pl = r?.players.find((p) => p.id === metaPing.playerId);
+          if (pl) pl.lastSeenAt = Date.now();
+        }
+        return;
+      }
 
       if (type === 'room:create') {
         detachWsFromRoom(ws);
@@ -1746,9 +1843,30 @@ export class ErrorOverlay extends (globalThis.HTMLElement || class {}) {}
     });
   });
 
+  server.on('error', (err) => {
+    console.error('HTTP server error:', err.message);
+  });
+
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Moul Lhanout server listening on http://localhost:${PORT}`);
   });
+
+  const shutdown = () => {
+    clearInterval(heartbeat);
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, 'Server restarting');
+      } catch {
+        // Ignore close errors
+      }
+    }
+    wss.close(() => {
+      server.close(() => process.exit(0));
+    });
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {

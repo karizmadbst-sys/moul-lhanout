@@ -76,6 +76,9 @@ export interface CoopEngineHooks {
     location: PlayerLocation;
     carried: string[];
     moving: boolean;
+    vx?: number;
+    vz?: number;
+    speed?: number;
   }) => void;
   onDeliver: (items: string[]) => void;
   onSubmitChange: (given: number) => void;
@@ -266,15 +269,36 @@ export class MoulLhanoutEngine {
   private cashierName = '';
   private poseEmitAccum = 0;
   private wasMovingLastFrame = false;
+  private lastPlayerVx = 0;
+  private lastPlayerVz = 0;
+  private lastPlayerSpeed = 0;
+  private lastSentPoseX = 0;
+  private lastSentPoseZ = 0;
+  private lastSentPoseYaw = 0;
+  private lastSentPoseVx = 0;
+  private lastSentPoseVz = 0;
+  private lastSentPoseLoc: PlayerLocation = 'shop';
+  private lastSentPoseMoving = false;
+  private lastSentPoseCarriedKey = '';
+  private lastSentPoseAt = 0;
   private lastDeliveredKey = '';
   private lastSleepOpen = false;
   private pendingStockPicks: Record<string, number> = {};
   private peerAvatar: CoopPlayerAvatar | null = null;
+  private peerPlayerId: string | null = null;
   private peerTargetPos = new THREE.Vector3(0.45, 0, -0.2);
+  private peerPredictedPos = new THREE.Vector3(0.45, 0, -0.2);
+  private peerVel = new THREE.Vector3();
   private peerTargetYaw = 0;
   private peerLocation: PlayerLocation = 'shop';
   private peerMoving = false;
+  private peerSpeed = 0;
   private peerVisible = false;
+  private peerHasPose = false;
+  private peerLastSeq = 0;
+  private peerLastTs = 0;
+  private peerLastRecvMs = 0;
+  private peerLastCarriedTop: string | null = null;
 
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
@@ -842,6 +866,23 @@ export class MoulLhanoutEngine {
     this.coopHooks = hooks;
   }
 
+  private resetLocalPoseEmitState(): void {
+    this.poseEmitAccum = 0;
+    this.wasMovingLastFrame = false;
+    this.lastPlayerVx = 0;
+    this.lastPlayerVz = 0;
+    this.lastPlayerSpeed = 0;
+    this.lastSentPoseX = 0;
+    this.lastSentPoseZ = 0;
+    this.lastSentPoseYaw = 0;
+    this.lastSentPoseVx = 0;
+    this.lastSentPoseVz = 0;
+    this.lastSentPoseLoc = 'shop';
+    this.lastSentPoseMoving = false;
+    this.lastSentPoseCarriedKey = '';
+    this.lastSentPoseAt = 0;
+  }
+
   startCoopSession(myId: string, myRole: PlayerRole, isHost: boolean): void {
     shopAudio.unlock();
     this.isCoop = true;
@@ -849,6 +890,7 @@ export class MoulLhanoutEngine {
     this.isHostPlayer = isHost;
     this.activeHomeRoom = isHost ? 1 : 2;
     this.myRole = myRole;
+    this.resetLocalPoseEmitState();
     this.mode = 'playing';
     this.location = 'shop';
     this.playerPos.set(isHost ? -0.35 : 0.65, 1.62, -0.15);
@@ -883,6 +925,7 @@ export class MoulLhanoutEngine {
     this.myRole = 'cashier';
     this.pendingStockPicks = {};
     this.paymentCustomerId = null;
+    this.resetLocalPoseEmitState();
     this.clearPeerAvatar();
     this.mode = 'title';
     this.location = 'shop';
@@ -908,7 +951,26 @@ export class MoulLhanoutEngine {
       disposeObject3D(this.peerAvatar.root);
       this.peerAvatar = null;
     }
+    this.peerPlayerId = null;
     this.peerVisible = false;
+    this.peerHasPose = false;
+    this.peerMoving = false;
+    this.peerSpeed = 0;
+    this.peerVel.set(0, 0, 0);
+    this.peerLastSeq = 0;
+    this.peerLastTs = 0;
+    this.peerLastRecvMs = 0;
+    this.peerLastCarriedTop = null;
+    this.peerLocation = 'shop';
+    this.peerTargetPos.set(0, 0, -1.6);
+    this.peerPredictedPos.set(0, 0, -1.6);
+  }
+
+  removePeerPlayer(playerId?: string): void {
+    if (!playerId || this.peerPlayerId === playerId) {
+      this.clearPeerAvatar();
+      this.emitHUD();
+    }
   }
 
   applyRoomPlayers(players: RoomPlayerView[]): void {
@@ -924,6 +986,10 @@ export class MoulLhanoutEngine {
 
     const peer = players.find((p) => p.id !== this.myPlayerId && p.connected);
     if (peer) {
+      if (this.peerPlayerId !== peer.id) {
+        this.clearPeerAvatar();
+      }
+      this.peerPlayerId = peer.id;
       if (!this.peerAvatar) {
         this.peerAvatar = createCoopPlayerAvatar(peer.name, peer.role, peer.color);
         this.peerAvatar.root.position.copy(this.peerTargetPos);
@@ -933,7 +999,7 @@ export class MoulLhanoutEngine {
       }
       this.peerAvatar.setSpeaking(peer.voiceSpeaking);
       this.peerVisible = true;
-    } else if (this.peerAvatar) {
+    } else if (this.peerAvatar || this.peerPlayerId !== null) {
       this.clearPeerAvatar();
     }
     this.emitHUD();
@@ -941,15 +1007,140 @@ export class MoulLhanoutEngine {
 
   applyPeerPose(pose: PlayerPosePayload): void {
     if (pose.playerId === this.myPlayerId) return;
+    if (!this.peerPlayerId || pose.playerId !== this.peerPlayerId) return;
+
+    const seq = typeof pose.seq === 'number' && Number.isFinite(pose.seq) ? pose.seq : 0;
+    const ts = typeof pose.ts === 'number' && Number.isFinite(pose.ts) ? pose.ts : 0;
+    // Ignore stale out-of-order pose packets while allowing client reload sequence resets
+    if (seq > 0 && this.peerLastSeq > 0 && seq <= this.peerLastSeq && !(ts > this.peerLastTs + 1500)) {
+      return;
+    }
+    if (seq > 0) this.peerLastSeq = seq;
+    if (ts > 0) this.peerLastTs = ts;
+
+    const prevLoc = this.peerLocation;
+    const prevPosX = this.peerTargetPos.x;
+    const prevPosZ = this.peerTargetPos.z;
+    const roomChanged = this.peerHasPose && prevLoc !== pose.location;
+    const distFromTarget = Math.hypot(pose.x - prevPosX, pose.z - prevPosZ);
+    const shouldSnap = !this.peerHasPose || roomChanged || distFromTarget > 3.5;
+
     this.peerTargetPos.set(pose.x, 0, pose.z);
     this.peerTargetYaw = pose.yaw + Math.PI;
     this.peerLocation = pose.location;
-    this.peerMoving = pose.moving;
+    this.peerMoving = Boolean(pose.moving);
+
+    const hasVel =
+      typeof pose.vx === 'number' &&
+      Number.isFinite(pose.vx) &&
+      typeof pose.vz === 'number' &&
+      Number.isFinite(pose.vz);
+    if (hasVel && pose.moving) {
+      const vx = Math.max(-6, Math.min(6, pose.vx!));
+      const vz = Math.max(-6, Math.min(6, pose.vz!));
+      this.peerVel.set(vx, 0, vz);
+      this.peerSpeed =
+        typeof pose.speed === 'number' && Number.isFinite(pose.speed)
+          ? Math.max(0, Math.min(6, pose.speed))
+          : Math.hypot(vx, vz);
+    } else if (pose.moving && this.peerHasPose && !roomChanged && this.peerLastRecvMs > 0) {
+      // Infer velocity for legacy senders that omit vx/vz
+      const dtSec = Math.max(0.03, Math.min(0.4, (performance.now() - this.peerLastRecvMs) / 1000));
+      const ivx = Math.max(-6, Math.min(6, (pose.x - prevPosX) / dtSec));
+      const ivz = Math.max(-6, Math.min(6, (pose.z - prevPosZ) / dtSec));
+      this.peerVel.set(ivx, 0, ivz);
+      this.peerSpeed = Math.hypot(ivx, ivz);
+    } else {
+      this.peerVel.set(0, 0, 0);
+      this.peerSpeed = 0;
+    }
+
+    this.peerLastRecvMs = performance.now();
+    this.peerHasPose = true;
+
     if (this.peerAvatar) {
+      if (shouldSnap) {
+        this.peerAvatar.root.position.set(pose.x, 0, pose.z);
+        this.peerAvatar.root.rotation.y = this.peerTargetYaw;
+      }
       const topRaw = pose.carried.length > 0 ? pose.carried[pose.carried.length - 1] : null;
       const top = topRaw ? decodeCarriedKey(topRaw).productId : null;
-      this.peerAvatar.setCarried(top);
+      if (top !== this.peerLastCarriedTop) {
+        this.peerLastCarriedTop = top;
+        this.peerAvatar.setCarried(top);
+      }
     }
+  }
+
+  private emitLocalPoseIfNeeded(dt: number, forceStop = false): void {
+    if (!this.isCoop || !this.coopHooks) return;
+    this.poseEmitAccum += dt;
+    const now = performance.now();
+    const x = Math.round(this.playerPos.x * 1000) / 1000;
+    const y = Math.round(this.playerPos.y * 100) / 100;
+    const z = Math.round(this.playerPos.z * 1000) / 1000;
+    const yaw = Math.round(this.yaw * 1000) / 1000;
+    const pitch = Math.round(this.pitch * 1000) / 1000;
+    const moving = forceStop ? false : this.wasMovingLastFrame;
+    const vx = moving ? Math.round(this.lastPlayerVx * 100) / 100 : 0;
+    const vz = moving ? Math.round(this.lastPlayerVz * 100) / 100 : 0;
+    const speed = moving ? Math.round(this.lastPlayerSpeed * 100) / 100 : 0;
+    const carried = this.carried.map(encodeCarriedKey);
+    const carriedKey = carried.join(',');
+
+    const firstSend = this.lastSentPoseAt === 0;
+    const stateTransition =
+      forceStop ||
+      firstSend ||
+      moving !== this.lastSentPoseMoving ||
+      this.location !== this.lastSentPoseLoc ||
+      carriedKey !== this.lastSentPoseCarriedKey;
+
+    let sharpTurn = false;
+    if (moving && this.lastSentPoseMoving && this.poseEmitAccum >= 0.03) {
+      const prevLen = Math.hypot(this.lastSentPoseVx, this.lastSentPoseVz);
+      const curLen = Math.hypot(vx, vz);
+      if (prevLen > 0.2 && curLen > 0.2) {
+        const dot = (this.lastSentPoseVx * vx + this.lastSentPoseVz * vz) / (prevLen * curLen);
+        if (dot < 0.72) sharpTurn = true;
+      }
+    }
+
+    const posDelta = Math.hypot(x - this.lastSentPoseX, z - this.lastSentPoseZ);
+    let yawDelta = Math.abs(yaw - this.lastSentPoseYaw);
+    while (yawDelta > Math.PI) yawDelta = Math.abs(yawDelta - Math.PI * 2);
+    const changed = posDelta > 0.008 || yawDelta > 0.015;
+    const heartbeatDue = now - this.lastSentPoseAt >= 1250;
+
+    if (!stateTransition && !sharpTurn) {
+      if (this.poseEmitAccum < 0.05) return;
+      if (!changed && !heartbeatDue) return;
+    }
+
+    this.poseEmitAccum = 0;
+    this.lastSentPoseX = x;
+    this.lastSentPoseZ = z;
+    this.lastSentPoseYaw = yaw;
+    this.lastSentPoseVx = vx;
+    this.lastSentPoseVz = vz;
+    this.lastSentPoseLoc = this.location;
+    this.lastSentPoseMoving = moving;
+    this.lastSentPoseCarriedKey = carriedKey;
+    this.lastSentPoseAt = now;
+
+    this.coopHooks.onSendPose({
+      x,
+      y,
+      z,
+      yaw,
+      pitch,
+      location: this.location,
+      carried,
+      moving,
+      vx,
+      vz,
+      speed,
+    });
   }
 
   applyServerState(state: SyncGameState): void {
@@ -2855,6 +3046,8 @@ export class MoulLhanoutEngine {
     const baseSpeed = this.keys.ShiftLeft || this.keys.ShiftRight ? 4.3 : 3.05;
     const speed = baseSpeed * mag;
 
+    const prevX = this.playerPos.x;
+    const prevZ = this.playerPos.z;
     if (isMoving) {
       const nx = inputX / rawMag;
       const ny = inputY / rawMag;
@@ -2876,12 +3069,17 @@ export class MoulLhanoutEngine {
       this.bobTime += dt * 1.5;
     }
 
+    const safeDt = Math.max(dt, 1e-4);
+    this.lastPlayerVx = (this.playerPos.x - prevX) / safeDt;
+    this.lastPlayerVz = (this.playerPos.z - prevZ) / safeDt;
+    this.lastPlayerSpeed = Math.hypot(this.lastPlayerVx, this.lastPlayerVz);
+
     if (this.handItemMesh) {
       this.handAnchor.position.y = -0.28 + Math.sin(this.bobTime * 2) * (isMoving ? 0.015 : 0.004);
       this.handAnchor.position.x = 0.32 + Math.cos(this.bobTime) * (isMoving ? 0.014 : 0.003);
     }
 
-    this.wasMovingLastFrame = isMoving;
+    this.wasMovingLastFrame = isMoving && this.lastPlayerSpeed > 0.05;
     this.updateCameraTransform(isMoving);
   }
 
@@ -3145,28 +3343,16 @@ export class MoulLhanoutEngine {
       }
       this.updateDayCycle(dt);
 
-      if (this.isCoop && this.coopHooks) {
-        this.poseEmitAccum += dt;
-        if (this.poseEmitAccum >= 0.065) {
-          this.poseEmitAccum = 0;
-          this.coopHooks.onSendPose({
-            x: Math.round(this.playerPos.x * 100) / 100,
-            y: Math.round(this.playerPos.y * 100) / 100,
-            z: Math.round(this.playerPos.z * 100) / 100,
-            yaw: Math.round(this.yaw * 1000) / 1000,
-            pitch: Math.round(this.pitch * 1000) / 1000,
-            location: this.location,
-            carried: this.carried.map(encodeCarriedKey),
-            moving: this.wasMovingLastFrame,
-          });
-        }
-      }
+      this.emitLocalPoseIfNeeded(dt);
       this.hudEmitAccum += dt;
       if (this.hudEmitAccum >= 0.1) {
         this.hudEmitAccum = 0;
         this.emitHUD();
       }
     } else if (this.mode === 'drawer' || this.mode === 'scale') {
+      if (this.lastSentPoseMoving) {
+        this.emitLocalPoseIfNeeded(dt, true);
+      }
       this.updateDayCycle(dt);
       const active = this.getActiveCustomer();
       if (active) {
@@ -3188,6 +3374,9 @@ export class MoulLhanoutEngine {
         this.emitHUD();
       }
     } else if (this.mode === 'sleep') {
+      if (this.lastSentPoseMoving) {
+        this.emitLocalPoseIfNeeded(dt, true);
+      }
       const sleepHome = this.getActiveHome();
       if (sleepHome) {
         // Gentle breathing POV lying on the pillow beside the nightstand & alarm clock
@@ -3216,20 +3405,34 @@ export class MoulLhanoutEngine {
       }
     }
 
-    // Smoothly interpolate teammate avatar in co-op (only show when in same shop/bedroom)
-    if (this.peerAvatar && this.peerVisible) {
+    // Smoothly predict & interpolate teammate avatar in co-op (frame-rate independent)
+    if (this.peerAvatar && this.peerVisible && this.peerHasPose) {
+      const ageSec = Math.max(0, (performance.now() - this.peerLastRecvMs) / 1000);
+      // Dead-reckoning horizon up to 180ms with smooth decay so dropped packets never drift through walls
+      const leadSec = this.peerMoving
+        ? Math.min(0.18, ageSec) * (ageSec > 0.18 ? Math.max(0, 1 - (ageSec - 0.18) / 0.25) : 1)
+        : 0;
+      this.peerPredictedPos.set(
+        this.peerTargetPos.x + this.peerVel.x * leadSec,
+        0,
+        this.peerTargetPos.z + this.peerVel.z * leadSec,
+      );
       const sameRoom =
         this.peerLocation === this.location &&
-        (this.location !== 'home' || Math.abs(this.peerTargetPos.x - this.playerPos.x) < 6);
+        (this.location !== 'home' || Math.abs(this.peerPredictedPos.x - this.playerPos.x) < 6);
       this.peerAvatar.root.visible = sameRoom;
       if (sameRoom) {
-        this.peerAvatar.root.position.lerp(this.peerTargetPos, Math.min(1, dt * 11));
+        const posAlpha = 1 - Math.exp(-16 * dt);
+        const rotAlpha = 1 - Math.exp(-18 * dt);
+        this.peerAvatar.root.position.lerp(this.peerPredictedPos, posAlpha);
         this.peerAvatar.root.rotation.y = this.lerpAngle(
           this.peerAvatar.root.rotation.y,
           this.peerTargetYaw,
-          dt * 11,
+          rotAlpha,
         );
-        this.peerAvatar.updateAnimation(dt, this.elapsed, this.peerMoving);
+        const animMoving = this.peerMoving && ageSec < 0.55;
+        const speedScale = animMoving ? Math.max(0.75, Math.min(1.5, this.peerSpeed / 3.05)) : 1;
+        this.peerAvatar.updateAnimation(dt, this.elapsed, animMoving, speedScale);
       }
     }
 

@@ -210,6 +210,11 @@ export interface PlayerPosePayload {
   location: PlayerLocation;
   carried: string[];
   moving: boolean;
+  seq?: number;
+  ts?: number;
+  vx?: number;
+  vz?: number;
+  speed?: number;
 }
 
 export interface SyncCustomerSnapshot {

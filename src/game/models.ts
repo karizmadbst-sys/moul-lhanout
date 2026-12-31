@@ -3807,7 +3807,7 @@ export interface CoopPlayerAvatar {
   setLabel: (name: string, role: PlayerRole, color: string) => void;
   setCarried: (productId: string | null) => void;
   setSpeaking: (speaking: boolean) => void;
-  updateAnimation: (dt: number, elapsed: number, moving: boolean) => void;
+  updateAnimation: (dt: number, elapsed: number, moving: boolean, speedScale?: number) => void;
 }
 
 export function createCoopPlayerAvatar(
@@ -3977,16 +3977,17 @@ export function createCoopPlayerAvatar(
     speaking = isSpeaking;
   };
 
-  const updateAnimation = (dt: number, elapsed: number, moving: boolean): void => {
+  const updateAnimation = (dt: number, elapsed: number, moving: boolean, speedScale = 1): void => {
     if (moving) {
-      const swing = Math.sin(elapsed * 9.0) * 0.42;
+      const rate = 9.0 * Math.max(0.6, Math.min(1.6, speedScale));
+      const swing = Math.sin(elapsed * rate) * 0.42;
       legL.rotation.x = swing;
       legR.rotation.x = -swing;
       armL.rotation.x = -swing * 0.65;
       armR.rotation.x = currentCarriedId
         ? THREE.MathUtils.lerp(armR.rotation.x, -0.78, dt * 8)
         : swing * 0.65;
-      bodyRoot.position.y = Math.abs(Math.sin(elapsed * 9.0)) * 0.035;
+      bodyRoot.position.y = Math.abs(Math.sin(elapsed * rate)) * 0.035;
     } else {
       legL.rotation.x = THREE.MathUtils.lerp(legL.rotation.x, 0, dt * 7);
       legR.rotation.x = THREE.MathUtils.lerp(legR.rotation.x, 0, dt * 7);

@@ -12,6 +12,13 @@ service cloud.firestore {
         && code.matches('^[1-9][0-9]{5}$');
     }
 
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 48
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -22,6 +29,11 @@ service cloud.firestore {
 
     function isValidString(val, minLen, maxLen) {
       return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOpenRoom(code) {
+      return exists(/databases/$(database)/documents/rooms/$(code))
+        && get(/databases/$(database)/documents/rooms/$(code)).data.status != 'closed';
     }
 
     function isValidRoomShape(data) {
@@ -36,6 +48,17 @@ service cloud.firestore {
         && data.updatedAt is timestamp
         && (!('answer' in data) || isValidString(data.answer, 10, 12000))
         && (!('guestName' in data) || isValidString(data.guestName, 1, 24));
+    }
+
+    function isValidRelayMsg(data) {
+      return data.keys().hasAll(['from', 'seq', 'payload', 'createdAt'])
+        && data.keys().hasOnly(['from', 'seq', 'payload', 'createdAt'])
+        && data.from in ['h', 'g']
+        && data.seq is int
+        && data.seq >= 1
+        && data.seq <= 1000000
+        && isValidString(data.payload, 2, 16000)
+        && data.createdAt is timestamp;
     }
 
     match /rooms/{roomCode} {
@@ -79,6 +102,25 @@ service cloud.firestore {
         );
 
       allow delete: if false;
+
+      match /relay/{msgId} {
+        allow get: if isValidRoomCode(roomCode)
+          && isValidId(msgId)
+          && isOpenRoom(roomCode);
+
+        allow list: if isValidRoomCode(roomCode)
+          && isOpenRoom(roomCode)
+          && existing().createdAt is timestamp;
+
+        allow create: if isValidRoomCode(roomCode)
+          && isValidId(msgId)
+          && isOpenRoom(roomCode)
+          && isValidRelayMsg(incoming())
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+        allow delete: if false;
+      }
     }
   }
 }

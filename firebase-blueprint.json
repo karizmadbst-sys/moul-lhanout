@@ -48,12 +48,43 @@
         }
       },
       "required": ["status", "hostName", "hostToken", "offer", "createdAt", "updatedAt"]
+    },
+    "RelayMessage": {
+      "title": "RelayMessage",
+      "description": "Ephemeral ordered multiplayer relay message under /rooms/{roomCode}/relay/{msgId} used when direct WebRTC P2P is blocked by NAT/CGNAT or drops on mobile networks.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string",
+          "enum": ["h", "g"],
+          "description": "Sender role: h for host, g for guest."
+        },
+        "seq": {
+          "type": "number",
+          "description": "Monotonic per-sender sequence integer between 1 and 1000000."
+        },
+        "payload": {
+          "type": "string",
+          "maxLength": 16000,
+          "description": "JSON-encoded game state, action, pose, call, or WebRTC voice signal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the relay message was created."
+        }
+      },
+      "required": ["from", "seq", "payload", "createdAt"]
     }
   },
   "firestore": {
     "/rooms/{roomCode}": {
       "schema": { "$ref": "#/entities/RoomSignal" },
       "description": "6-digit numeric room code signaling documents (no list/query access)."
+    },
+    "/rooms/{roomCode}/relay/{msgId}": {
+      "schema": { "$ref": "#/entities/RelayMessage" },
+      "description": "Ephemeral cross-network relay messages scoped to an open 6-digit room."
     }
   }
 }

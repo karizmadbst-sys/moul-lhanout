@@ -345,6 +345,38 @@ export default function App() {
       onPeerPose: (pose) => {
         engineRef.current?.applyPeerPose(pose);
       },
+      onPlayerRemoved: (playerId) => {
+        engineRef.current?.removePeerPlayer(playerId);
+        if (lastPeerIdRef.current === playerId) {
+          lastPeerIdRef.current = null;
+          voiceRef.current?.resetPeer(false);
+        }
+        setPeerCall((prev) => {
+          if (prev.status !== 'idle' && prev.peerId === playerId) {
+            shopAudio.stopCallRing();
+            return {
+              status: 'idle',
+              peerId: '',
+              peerName: '',
+              peerPhone: '',
+              startedAt: null,
+            };
+          }
+          return prev;
+        });
+        const cur = roomRef.current;
+        if (cur && cur.players.some((p) => p.id === playerId)) {
+          const updated: CoopRoomState = {
+            ...cur,
+            players: cur.players.filter((p) => p.id !== playerId),
+          };
+          roomRef.current = updated;
+          setCoopRoom(updated);
+          if (updated.started) {
+            engineRef.current?.applyRoomPlayers(updated.players);
+          }
+        }
+      },
       onToast: (message, type) => pushToast(message, type),
       onSound: (sound) => engineRef.current?.playRemoteSound(sound),
       onDeliverAck: (ok, accepted) => engineRef.current?.handleDeliverAck(ok, accepted),
@@ -388,8 +420,7 @@ export default function App() {
           startedAt: info.startedAt,
         });
         // Activate real WebRTC microphone audio immediately on both ends
-        const me = roomRef.current?.players.find((p) => p.id === myIdRef.current);
-        const isPolite = !(me?.isHost ?? true);
+        const isPolite = getIsPolite(roomRef.current, myIdRef.current);
         void voiceRef.current?.setMuted(false, isPolite);
         pushToast(`📞 تشدّات المكالمة مع ${info.peerName}! هضر دابا.`, 'good');
       },
@@ -413,8 +444,7 @@ export default function App() {
           peerPhone: '',
           startedAt: null,
         });
-        const me = roomRef.current?.players.find((p) => p.id === myIdRef.current);
-        const isPolite = !(me?.isHost ?? true);
+        const isPolite = getIsPolite(roomRef.current, myIdRef.current);
         void voiceRef.current?.setMuted(true, isPolite);
         pushToast(byName ? `تقطعت المكالمة (${byName}).` : 'تقطعت المكالمة.', 'info');
       },
@@ -742,8 +772,7 @@ export default function App() {
     shopAudio.unlock();
     shopAudio.stopCallRing();
     voiceRef.current?.unlockAudio();
-    const me = roomRef.current?.players.find((p) => p.id === myIdRef.current);
-    const isPolite = !(me?.isHost ?? true);
+    const isPolite = getIsPolite(roomRef.current, myIdRef.current);
     void voiceRef.current?.setMuted(false, isPolite);
     netRef.current?.callAccept();
   };
@@ -756,8 +785,7 @@ export default function App() {
 
   const handleEndPeerCall = () => {
     shopAudio.stopCallRing();
-    const me = roomRef.current?.players.find((p) => p.id === myIdRef.current);
-    const isPolite = !(me?.isHost ?? true);
+    const isPolite = getIsPolite(roomRef.current, myIdRef.current);
     void voiceRef.current?.setMuted(true, isPolite);
     netRef.current?.callEnd();
     setPeerCall(IDLE_CALL);
@@ -1228,7 +1256,7 @@ export default function App() {
                     <button
                       className="btn-link"
                       onClick={() =>
-                        void voiceRef.current?.onPeerJoined(getIsPolite(coopRoom, myId))
+                        void voiceRef.current?.onPeerJoined(getIsPolite(coopRoom, myId), true)
                       }
                     >
                       عاود الربط

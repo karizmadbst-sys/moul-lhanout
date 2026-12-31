@@ -1,10 +1,15 @@
 import {
+  collection,
   doc,
   getDoc,
+  limit,
   onSnapshot,
+  orderBy,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../firebase';
@@ -22,6 +27,7 @@ export interface NetCallbacks {
   onRoomUpdate?: (room: CoopRoomState) => void;
   onGameState?: (state: SyncGameState) => void;
   onPeerPose?: (pose: PlayerPosePayload) => void;
+  onPlayerRemoved?: (playerId: string, reason?: string) => void;
   onToast?: (message: string, type: ToastType) => void;
   onSound?: (sound: string) => void;
   onDeliverAck?: (ok: boolean, accepted: string[]) => void;
@@ -40,10 +46,13 @@ export interface NetCallbacks {
 
 const SESSION_KEY = 'moul_lhanout_session_id';
 const SERVER_URL_KEY = 'moul_lhanout_server_url'; // LAN server key
-const WS_CONNECT_TIMEOUT_MS = 2500;
-const WS_ROOM_ACK_TIMEOUT_MS = 3500;
-const HTTP_TIMEOUT_MS = 6500;
-const HTTP_POLL_MS = 220;
+const WS_CONNECT_TIMEOUT_MS = 6000;
+const WS_ROOM_ACK_TIMEOUT_MS = 4500;
+const WS_PING_INTERVAL_MS = 15_000;
+const HTTP_TIMEOUT_MS = 7500;
+const HTTP_POLL_MS = 100;
+const RELAY_POSE_MIN_INTERVAL_MS = 150;
+const RELAY_MAX_PAYLOAD_CHARS = 15_500;
 
 export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
@@ -186,9 +195,44 @@ export class CoopNetClient {
   private signalUnsub: Unsubscribe | null = null;
   private signalRoomCode: string | null = null;
   private signalClosed = false;
+  private wsPingTimer: number | null = null;
+  private relayUnsub: Unsubscribe | null = null;
+  private relayRoomCode: string | null = null;
+  private relayRole: 'h' | 'g' | null = null;
+  private relaySeq = 0;
+  private relaySeenSeq = 0;
+  private relayLastPoseAt = 0;
+  private relayPendingPose: Record<string, unknown> | null = null;
+  private relayPoseTimer: number | null = null;
+  private relayActive = false;
+  private poseSeq = 0;
+  private wsUpgradeTimer: number | null = null;
+  private wsUpgradeAttempt = 0;
+  private serverProbeCache: { url: string; ok: boolean; at: number } | null = null;
+  private cleanupNetListeners: (() => void) | null = null;
 
   constructor(callbacks: NetCallbacks) {
     this.cb = callbacks;
+    if (typeof window !== 'undefined') {
+      const handleResume = () => {
+        if (this.closedByUser || !this.roomCode) return;
+        if (this.transport === 'ws' || this.transport === 'http') {
+          this.preferHttp = false;
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            this.ensureSocket();
+          }
+        }
+      };
+      const handleVisibility = () => {
+        if (!document.hidden) handleResume();
+      };
+      window.addEventListener('online', handleResume);
+      document.addEventListener('visibilitychange', handleVisibility);
+      this.cleanupNetListeners = () => {
+        window.removeEventListener('online', handleResume);
+        document.removeEventListener('visibilitychange', handleVisibility);
+      };
+    }
   }
 
   get myId(): string | null {
@@ -230,11 +274,15 @@ export class CoopNetClient {
     if (raw && /^https?:\/\//i.test(raw)) {
       return raw;
     }
-    return window.location.origin;
+    if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
+      return window.location.origin;
+    }
+    return '';
   }
 
   private wsUrl(): string {
     const base = this.serverBaseUrl();
+    if (!base) throw new Error('No server URL available');
     const url = new URL(base);
     const proto = url.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${proto}//${url.host}/ws`;
@@ -275,6 +323,31 @@ export class CoopNetClient {
     }
   }
 
+  private stopWsUpgrade(): void {
+    if (this.wsUpgradeTimer !== null) {
+      window.clearTimeout(this.wsUpgradeTimer);
+      this.wsUpgradeTimer = null;
+    }
+  }
+
+  private scheduleWsUpgrade(): void {
+    if (this.closedByUser || !this.roomCode || this.transport !== 'http') return;
+    if (this.wsUpgradeTimer !== null) return;
+    const delays = [3500, 7000, 15_000];
+    const delay = delays[Math.min(this.wsUpgradeAttempt, delays.length - 1)];
+    this.wsUpgradeAttempt++;
+    this.wsUpgradeTimer = window.setTimeout(() => {
+      this.wsUpgradeTimer = null;
+      if (this.closedByUser || !this.roomCode || this.transport !== 'http') return;
+      if (document.hidden) {
+        this.scheduleWsUpgrade();
+        return;
+      }
+      this.preferHttp = false;
+      this.ensureSocket();
+    }, delay);
+  }
+
   private stopHttpPolling(): void {
     if (this.pollTimerId !== null) {
       window.clearTimeout(this.pollTimerId);
@@ -285,6 +358,7 @@ export class CoopNetClient {
 
   private startHttpPolling(): void {
     this.stopHttpPolling();
+    this.scheduleWsUpgrade();
     const tick = async () => {
       if (this.closedByUser || this.transport !== 'http' || !this.roomCode) return;
       if (this.pollInFlight) {
@@ -344,7 +418,7 @@ export class CoopNetClient {
       } finally {
         this.pollInFlight = false;
         if (!this.closedByUser && this.transport === 'http' && this.roomCode) {
-          const delay = document.hidden ? 900 : HTTP_POLL_MS;
+          const delay = document.hidden ? 600 : HTTP_POLL_MS;
           this.pollTimerId = window.setTimeout(() => void tick(), delay);
         }
       }
@@ -352,8 +426,199 @@ export class CoopNetClient {
     this.pollTimerId = window.setTimeout(() => void tick(), HTTP_POLL_MS);
   }
 
+  private stopWsPing(): void {
+    if (this.wsPingTimer !== null) {
+      window.clearInterval(this.wsPingTimer);
+      this.wsPingTimer = null;
+    }
+  }
+
+  private startWsPing(): void {
+    this.stopWsPing();
+    this.wsPingTimer = window.setInterval(() => {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          // onclose handles reconnect
+        }
+      }
+    }, WS_PING_INTERVAL_MS);
+  }
+
+  private clearRelayPoseTimer(): void {
+    if (this.relayPoseTimer !== null) {
+      window.clearTimeout(this.relayPoseTimer);
+      this.relayPoseTimer = null;
+    }
+    this.relayPendingPose = null;
+  }
+
+  private stopCloudRelay(): void {
+    this.clearRelayPoseTimer();
+    const unsub = this.relayUnsub;
+    this.relayUnsub = null;
+    this.relayActive = false;
+    this.relayRoomCode = null;
+    this.relayRole = null;
+    this.relaySeq = 0;
+    this.relaySeenSeq = 0;
+    this.relayLastPoseAt = 0;
+    if (unsub) {
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe error
+      }
+    }
+  }
+
+  private activateCloudRelay(
+    code: string,
+    role: 'h' | 'g',
+    onMessage: (msg: Record<string, unknown>) => void,
+  ): void {
+    if (this.closedByUser || (this.relayActive && this.relayRoomCode === code && this.relayRole === role)) {
+      return;
+    }
+    this.stopCloudRelay();
+    this.relayActive = true;
+    this.relayRoomCode = code;
+    this.relayRole = role;
+    const otherRole: 'h' | 'g' = role === 'h' ? 'g' : 'h';
+    const relayPath = `rooms/${code}/relay`;
+
+    try {
+      const q = query(
+        collection(db, 'rooms', code, 'relay'),
+        where('createdAt', '>=', new Date(0)),
+        orderBy('createdAt', 'desc'),
+        limit(40),
+      );
+      this.relayUnsub = onSnapshot(
+        q,
+        (snap) => {
+          if (this.closedByUser || !this.relayActive || this.relayRoomCode !== code) return;
+          const fresh: { seq: number; payload: string }[] = [];
+          for (const change of snap.docChanges()) {
+            if (change.type !== 'added') continue;
+            const data = change.doc.data() as { from?: unknown; seq?: unknown; payload?: unknown };
+            if (data.from !== otherRole) continue;
+            const seq = Number(data.seq);
+            if (!Number.isInteger(seq) || seq <= this.relaySeenSeq) continue;
+            if (typeof data.payload !== 'string') continue;
+            fresh.push({ seq, payload: data.payload });
+          }
+          fresh.sort((a, b) => a.seq - b.seq);
+          let latestPoseItem: { seq: number; parsed: Record<string, unknown> } | null = null;
+          const ordered: { seq: number; parsed: Record<string, unknown>; isPose: boolean }[] = [];
+          for (const item of fresh) {
+            this.relaySeenSeq = Math.max(this.relaySeenSeq, item.seq);
+            try {
+              const parsed = JSON.parse(item.payload) as Record<string, unknown>;
+              const isPose = parsed.type === 'player:pose' || parsed.type === 'peer:pose';
+              if (isPose) {
+                latestPoseItem = { seq: item.seq, parsed };
+              }
+              ordered.push({ seq: item.seq, parsed, isPose });
+            } catch {
+              // Ignore malformed relay message
+            }
+          }
+          // Skip stale intermediate poses within the same snapshot batch
+          for (const entry of ordered) {
+            if (entry.isPose && latestPoseItem && entry.seq !== latestPoseItem.seq) {
+              continue;
+            }
+            onMessage(entry.parsed);
+          }
+        },
+        (err) => {
+          if (this.closedByUser || !this.relayActive) return;
+          // Room may have been closed by peer on exit
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('permission-denied')) {
+            console.warn('Relay listener warning:', msg);
+          }
+        },
+      );
+    } catch {
+      this.relayActive = false;
+      handleFirestoreError(new Error('Failed to start cloud relay'), OperationType.LIST, relayPath);
+    }
+
+    this.cb.onConnectionChange?.(true);
+  }
+
+  private writeCloudRelayDoc(
+    payload: Record<string, unknown>,
+    code: string,
+    role: 'h' | 'g',
+    explicitSeq?: number,
+  ): void {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(payload);
+    } catch {
+      return;
+    }
+    if (serialized.length < 2 || serialized.length > RELAY_MAX_PAYLOAD_CHARS) return;
+
+    const seq = explicitSeq ?? ++this.relaySeq;
+    if (seq > 1_000_000) return;
+    const msgId = `${role}_${seq}`;
+    void setDoc(doc(db, 'rooms', code, 'relay', msgId), {
+      from: role,
+      seq,
+      payload: serialized,
+      createdAt: serverTimestamp(),
+    }).catch(() => {
+      // Room may have closed or device briefly lost signal
+    });
+  }
+
+  private sendCloudRelay(
+    payload: Record<string, unknown>,
+    opts?: { allowWhenClosing?: boolean; code?: string; role?: 'h' | 'g'; seq?: number },
+  ): void {
+    const code = opts?.code ?? this.relayRoomCode;
+    const role = opts?.role ?? this.relayRole;
+    if (!code || !role) return;
+    if (!opts?.allowWhenClosing && (!this.relayActive || this.closedByUser)) return;
+
+    const type = String(payload.type || '');
+    const isPose = type === 'player:pose' || type === 'peer:pose';
+    if (isPose && !opts?.allowWhenClosing) {
+      const now = Date.now();
+      const elapsed = now - this.relayLastPoseAt;
+      if (elapsed < RELAY_POSE_MIN_INTERVAL_MS) {
+        // Coalesce latest pose and flush on trailing edge so stop/turn poses are never dropped
+        this.relayPendingPose = payload;
+        if (this.relayPoseTimer === null) {
+          const waitMs = Math.max(16, RELAY_POSE_MIN_INTERVAL_MS - elapsed);
+          this.relayPoseTimer = window.setTimeout(() => {
+            this.relayPoseTimer = null;
+            const pending = this.relayPendingPose;
+            this.relayPendingPose = null;
+            if (!pending || !this.relayActive || this.closedByUser || !this.relayRoomCode || !this.relayRole) {
+              return;
+            }
+            this.relayLastPoseAt = Date.now();
+            this.writeCloudRelayDoc(pending, this.relayRoomCode, this.relayRole);
+          }, waitMs);
+        }
+        return;
+      }
+      this.clearRelayPoseTimer();
+      this.relayLastPoseAt = now;
+    }
+
+    this.writeCloudRelayDoc(payload, code, role, opts?.seq);
+  }
+
   private dispatchMessage(msg: Record<string, unknown>): void {
     const type = String(msg.type || '');
+    if (type === 'pong') return;
     if (type === 'room:joined') {
       this.clearRoomAckTimeout();
       this.isAutoRejoining = false;
@@ -379,6 +644,18 @@ export class CoopNetClient {
       this.cb.onGameState?.(msg.state as SyncGameState);
     } else if (type === 'peer:pose') {
       this.cb.onPeerPose?.(msg.pose as PlayerPosePayload);
+    } else if (type === 'player:removed') {
+      const removedId = String(msg.playerId || '');
+      if (removedId) {
+        this.cb.onPlayerRemoved?.(removedId, msg.reason ? String(msg.reason) : 'left');
+      }
+    } else if (type === 'room:leave') {
+      const leavingId = msg.playerId ? String(msg.playerId) : '';
+      if (leavingId) {
+        this.cb.onPlayerRemoved?.(leavingId, 'left');
+      }
+      this.cb.onToast?.('المضيف خرج من البيت.', 'warn');
+      this.cb.onConnectionChange?.(false);
     } else if (type === 'game:toast') {
       this.cb.onToast?.(
         String(msg.message || ''),
@@ -478,6 +755,9 @@ export class CoopNetClient {
       if (this.ws !== socket) return;
       this.clearConnectTimeout();
       this.stopHttpPolling();
+      this.stopWsUpgrade();
+      this.wsUpgradeAttempt = 0;
+      this.startWsPing();
       this.transport = 'ws';
       this.preferHttp = false;
       this.pendingOnFail = [];
@@ -511,6 +791,7 @@ export class CoopNetClient {
     socket.onclose = () => {
       if (this.ws !== socket) return;
       this.clearConnectTimeout();
+      this.stopWsPing();
       this.ws = null;
       const hadPending = this.pendingOnFail.length > 0;
       if (hadPending) {
@@ -531,6 +812,8 @@ export class CoopNetClient {
         if (this.transport === 'ws') {
           this.transport = 'http';
           this.startHttpPolling();
+        } else if (this.transport === 'http') {
+          this.scheduleWsUpgrade();
         }
         if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
         this.reconnectTimer = window.setTimeout(() => {
@@ -538,7 +821,7 @@ export class CoopNetClient {
           if (!this.closedByUser && this.roomCode && !this.preferHttp) {
             this.ensureSocket();
           }
-        }, 2400);
+        }, 2000);
       }
     };
 
@@ -792,14 +1075,74 @@ export class CoopNetClient {
     return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 14)}`.slice(0, 24);
   }
 
+  private async isDedicatedServerReachable(): Promise<boolean> {
+    const base = this.serverBaseUrl();
+    if (!base) return false;
+    const now = Date.now();
+    if (
+      this.serverProbeCache &&
+      this.serverProbeCache.url === base &&
+      now - this.serverProbeCache.at < 15_000
+    ) {
+      return this.serverProbeCache.ok;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1800);
+    let ok = false;
+    try {
+      const res = await fetch(`${base}/api/health`, { signal: controller.signal });
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          const data = (await res.json()) as { ok?: boolean; transport?: string; rooms?: unknown };
+          ok = Boolean(data.ok && (data.transport === 'ws+http' || typeof data.rooms === 'number'));
+        }
+      }
+    } catch {
+      ok = false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+    this.serverProbeCache = { url: base, ok, at: now };
+    return ok;
+  }
+
+  private async doesServerRoomExist(code: string): Promise<boolean> {
+    const base = this.serverBaseUrl();
+    if (!base) return false;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 1600);
+    try {
+      const res = await fetch(`${base}/api/rooms/${encodeURIComponent(code)}/exists`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) return false;
+      const data = (await res.json()) as { ok?: boolean; exists?: boolean };
+      return Boolean(data.ok && data.exists);
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
   async createSixDigitRoom(name: string): Promise<string> {
     this.leaveRoom();
+    const epoch = this.requestEpoch;
     this.closedByUser = false;
     const cleanName = (name.trim() || 'مول الحانوت').slice(0, 24);
     this.playerName = cleanName;
 
+    if (await this.isDedicatedServerReachable()) {
+      if (epoch !== this.requestEpoch || this.closedByUser) return '';
+      this.createRoom(cleanName);
+      return '';
+    }
+    if (epoch !== this.requestEpoch || this.closedByUser) return '';
+
     let chosenCode = '';
     for (let attempt = 0; attempt < 6; attempt++) {
+      if (epoch !== this.requestEpoch || this.closedByUser) return '';
       const candidate = this.randomSixDigitCode();
       const path = `rooms/${candidate}`;
       try {
@@ -812,6 +1155,7 @@ export class CoopNetClient {
         handleFirestoreError(err, OperationType.GET, path);
       }
     }
+    if (epoch !== this.requestEpoch || this.closedByUser) return '';
     if (!chosenCode) {
       throw new Error('ما قدرناش نلقاو كود خاوي دابا. عاود جرب.');
     }
@@ -828,20 +1172,53 @@ export class CoopNetClient {
         this.roomCode = chosenCode;
         this.cb.onConnectionChange?.(true);
       },
+      onChannelOpen: () => {
+        if (this.offlineHost !== host) return;
+        this.stopCloudRelay();
+      },
+      onNeedRelay: () => {
+        if (this.offlineHost !== host || this.closedByUser) return;
+        this.activateCloudRelay(chosenCode, 'h', (msg) => host.receiveExternalMessage(msg));
+        host.setExternalTransport((payload) => this.sendCloudRelay(payload));
+      },
       onDisconnect: () => {
         if (this.offlineHost !== host) return;
         this.cb.onConnectionChange?.(false);
       },
       onFailed: (msg) => {
         if (this.offlineHost !== host) return;
-        this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+        this.activateCloudRelay(chosenCode, 'h', (m) => host.receiveExternalMessage(m));
+        host.setExternalTransport((payload) => this.sendCloudRelay(payload));
+        if (!this.relayActive) {
+          this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+        }
       },
     });
     this.offlineHost = host;
     this.transport = 'p2p_host';
     this.roomCode = chosenCode;
 
-    const offer = await host.createRawOffer(true);
+    let offer: string;
+    try {
+      offer = await host.createRawOffer(true);
+    } catch (err) {
+      host.close();
+      if (this.offlineHost === host) {
+        this.offlineHost = null;
+        this.transport = 'none';
+        this.roomCode = null;
+      }
+      throw err;
+    }
+    if (epoch !== this.requestEpoch || this.closedByUser || this.offlineHost !== host) {
+      host.close();
+      if (this.offlineHost === host) {
+        this.offlineHost = null;
+        this.transport = 'none';
+        this.roomCode = null;
+      }
+      return '';
+    }
     if (offer.length > 12000) {
       host.close();
       this.offlineHost = null;
@@ -882,16 +1259,12 @@ export class CoopNetClient {
         const data = snap.data() as { status?: string; answer?: string };
         if (data.status === 'joined' && typeof data.answer === 'string' && data.answer.length >= 10) {
           answerApplied = true;
+          // Keep the Firestore room open (status: 'joined') until leaveRoom() so cloud relay stays available if P2P is blocked by NAT/CGNAT
           void host
             .acceptRawAnswer(data.answer)
-            .then(() => {
-              this.closeActiveSignalRoom();
-            })
-            .catch((err) => {
-              this.cb.onError?.(
-                err instanceof Error ? err.message : 'تعذر قبول اتصال صاحبك.',
-                'OFFLINE_CONNECT_FAILED',
-              );
+            .catch(() => {
+              this.activateCloudRelay(chosenCode, 'h', (m) => host.receiveExternalMessage(m));
+              host.setExternalTransport((payload) => this.sendCloudRelay(payload));
             });
         }
       },
@@ -911,9 +1284,28 @@ export class CoopNetClient {
       throw new Error('كتب كود البيت مكون من 6 أرقام (مثال: 482917)!');
     }
     this.leaveRoom();
+    const epoch = this.requestEpoch;
     this.closedByUser = false;
     const cleanName = (name.trim() || 'صاحبي').slice(0, 24);
     this.playerName = cleanName;
+
+    if (await this.isDedicatedServerReachable()) {
+      if (epoch !== this.requestEpoch || this.closedByUser) return;
+      if (await this.doesServerRoomExist(code)) {
+        if (epoch !== this.requestEpoch || this.closedByUser) return;
+        this.joinRoom(code, cleanName);
+        return;
+      }
+      if (epoch !== this.requestEpoch || this.closedByUser) return;
+      const roomRefCheck = doc(db, 'rooms', code);
+      const snapCheck = await getDoc(roomRefCheck).catch(() => null);
+      if (epoch !== this.requestEpoch || this.closedByUser) return;
+      if (!snapCheck || !snapCheck.exists()) {
+        this.joinRoom(code, cleanName);
+        return;
+      }
+    }
+    if (epoch !== this.requestEpoch || this.closedByUser) return;
 
     const roomRef = doc(db, 'rooms', code);
     const roomPath = `rooms/${code}`;
@@ -928,15 +1320,26 @@ export class CoopNetClient {
       if (err instanceof Error && err.message.includes('هاد الكود')) throw err;
       handleFirestoreError(err, OperationType.GET, roomPath);
     }
+    if (epoch !== this.requestEpoch || this.closedByUser) return;
 
     if (!data || data.status !== 'waiting' || typeof data.offer !== 'string') {
       throw new Error('هاد البيت عامر ولا تسد! طلب من صاحبك كود جديد.');
     }
 
     const guest = new OfflineP2PGuest(cleanName, {
+      sessionId: this.sessionId,
       onMessage: (msg) => {
         if (this.offlineGuest !== guest) return;
         this.dispatchMessage(msg);
+      },
+      onChannelOpen: () => {
+        if (this.offlineGuest !== guest) return;
+        this.stopCloudRelay();
+      },
+      onNeedRelay: () => {
+        if (this.offlineGuest !== guest || this.closedByUser) return;
+        this.activateCloudRelay(code, 'g', (m) => guest.receiveExternalMessage(m));
+        guest.setExternalTransport((payload) => this.sendCloudRelay(payload));
       },
       onDisconnect: () => {
         if (this.offlineGuest !== guest) return;
@@ -944,19 +1347,51 @@ export class CoopNetClient {
       },
       onFailed: (msg) => {
         if (this.offlineGuest !== guest) return;
-        this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+        this.activateCloudRelay(code, 'g', (m) => guest.receiveExternalMessage(m));
+        guest.setExternalTransport((payload) => this.sendCloudRelay(payload));
+        if (!this.relayActive) {
+          this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+        }
       },
     });
     this.offlineGuest = guest;
     this.transport = 'p2p_guest';
     this.roomCode = code;
+    this.signalRoomCode = code;
+    this.signalClosed = false;
 
-    const answer = await guest.createRawAnswer(data.offer, true);
+    let answer: string;
+    try {
+      answer = await guest.createRawAnswer(data.offer, true);
+    } catch (err) {
+      guest.close();
+      if (this.offlineGuest === guest) {
+        this.offlineGuest = null;
+        this.transport = 'none';
+        this.roomCode = null;
+        this.signalRoomCode = null;
+        this.signalClosed = true;
+      }
+      throw err;
+    }
+    if (epoch !== this.requestEpoch || this.closedByUser || this.offlineGuest !== guest) {
+      guest.close();
+      if (this.offlineGuest === guest) {
+        this.offlineGuest = null;
+        this.transport = 'none';
+        this.roomCode = null;
+        this.signalRoomCode = null;
+        this.signalClosed = true;
+      }
+      return;
+    }
     if (answer.length > 12000) {
       guest.close();
       this.offlineGuest = null;
       this.transport = 'none';
       this.roomCode = null;
+      this.signalRoomCode = null;
+      this.signalClosed = true;
       throw new Error('بيانات الاتصال كبيرة بزاف. عاود جرب.');
     }
 
@@ -1017,6 +1452,7 @@ export class CoopNetClient {
     this.closedByUser = false;
     this.playerName = name.trim() || 'صاحبي';
     const guest = new OfflineP2PGuest(this.playerName, {
+      sessionId: this.sessionId,
       onMessage: (msg) => {
         if (this.offlineGuest !== guest) return;
         this.dispatchMessage(msg);
@@ -1037,6 +1473,9 @@ export class CoopNetClient {
   }
 
   cancelOfflineSetup(): void {
+    this.closedByUser = true;
+    this.requestEpoch++;
+    this.stopCloudRelay();
     this.closeActiveSignalRoom();
     const h = this.offlineHost;
     const g = this.offlineGuest;
@@ -1056,15 +1495,28 @@ export class CoopNetClient {
     this.requestEpoch++;
     this.clearConnectTimeout();
     this.clearRoomAckTimeout();
+    this.stopWsPing();
+    this.stopWsUpgrade();
+    this.wsUpgradeAttempt = 0;
     this.stopHttpPolling();
-    this.closeActiveSignalRoom();
+    this.clearRelayPoseTimer();
     const h = this.offlineHost;
     const g = this.offlineGuest;
     this.offlineHost = null;
     this.offlineGuest = null;
     const prevCode = this.roomCode;
     const wasHttp = this.transport === 'http';
+    const wasHost = this.transport === 'p2p_host';
     const wasGuest = this.transport === 'p2p_guest';
+    const hadRelay = this.relayActive;
+    const relayCode = this.relayRoomCode;
+    const relayRole = this.relayRole;
+    let leaveRelaySeq = this.relaySeq;
+    const prevRelayUnsub = this.relayUnsub;
+    const prevSignalUnsub = this.signalUnsub;
+    const prevSignalRoomCode = this.signalRoomCode;
+    const prevSignalAlreadyClosed = this.signalClosed;
+
     this.roomCode = null;
     this.playerId = null;
     this.transport = 'none';
@@ -1075,17 +1527,82 @@ export class CoopNetClient {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (wasGuest && g) {
-      g.send({ type: 'room:leave' });
+
+    // Clear relay/signal references immediately so a new room can start cleanly
+    this.relayUnsub = null;
+    this.relayActive = false;
+    this.relayRoomCode = null;
+    this.relayRole = null;
+    this.relaySeq = 0;
+    this.relaySeenSeq = 0;
+    this.relayLastPoseAt = 0;
+    this.signalUnsub = null;
+    this.signalRoomCode = null;
+    this.signalClosed = true;
+
+    const finishRelayAndSignalCleanup = () => {
+      if (prevRelayUnsub) {
+        try {
+          prevRelayUnsub();
+        } catch {
+          // Ignore unsubscribe error
+        }
+      }
+      if (prevSignalUnsub) {
+        try {
+          prevSignalUnsub();
+        } catch {
+          // Ignore unsubscribe error
+        }
+      }
+      if (prevSignalRoomCode && !prevSignalAlreadyClosed && !wasGuest) {
+        void updateDoc(doc(db, 'rooms', prevSignalRoomCode), {
+          status: 'closed',
+          updatedAt: serverTimestamp(),
+        }).catch(() => {
+          // Room may already be closed by peer or offline
+        });
+      }
+    };
+
+    if (hadRelay && relayCode && relayRole && (wasHost || wasGuest)) {
+      const sendLeavePayload = (payload: Record<string, unknown>) =>
+        this.sendCloudRelay(payload, {
+          allowWhenClosing: true,
+          code: relayCode,
+          role: relayRole,
+          seq: ++leaveRelaySeq,
+        });
+      if (wasHost && h) {
+        h.setExternalTransport(sendLeavePayload);
+        h.hostLeave();
+      } else if (wasGuest && g) {
+        g.setExternalTransport(sendLeavePayload);
+        g.send({ type: 'room:leave' });
+        g.close();
+      }
+      // Allow Firestore write to flush before closing the room gate used by security rules
+      window.setTimeout(finishRelayAndSignalCleanup, 180);
+    } else {
+      if (wasHost && h) {
+        h.hostLeave();
+      } else {
+        h?.close();
+      }
+      if (wasGuest && g) {
+        g.send({ type: 'room:leave' });
+      }
+      g?.close();
+      finishRelayAndSignalCleanup();
     }
-    h?.close();
-    g?.close();
+
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'room:leave' }));
     } else if (wasHttp && prevCode) {
       void fetch(this.apiUrl(`/api/rooms/${encodeURIComponent(prevCode)}/leave`), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        keepalive: true,
         body: JSON.stringify({ sessionId: this.sessionId }),
       }).catch(() => {});
     }
@@ -1115,8 +1632,15 @@ export class CoopNetClient {
     location: PlayerLocation;
     carried: string[];
     moving: boolean;
+    vx?: number;
+    vz?: number;
+    speed?: number;
+    seq?: number;
+    ts?: number;
   }): void {
-    this.sendRaw({ type: 'player:pose', ...pose });
+    const seq = pose.seq ?? ++this.poseSeq;
+    const ts = pose.ts ?? Date.now();
+    this.sendRaw({ type: 'player:pose', ...pose, seq, ts });
   }
 
   deliverItems(items: string[]): void {
@@ -1197,5 +1721,7 @@ export class CoopNetClient {
 
   dispose(): void {
     this.leaveRoom();
+    this.cleanupNetListeners?.();
+    this.cleanupNetListeners = null;
   }
 }

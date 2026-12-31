@@ -17,13 +17,27 @@ export interface VoiceCallbacks {
   onLinkStatus?: (status: VoiceLinkStatus) => void;
 }
 
-const RTC_CONFIG: RTCConfiguration = {
-  iceServers: [
+function buildIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:stun2.l.google.com:19302' },
     { urls: 'stun:stun3.l.google.com:19302' },
-  ],
+  ];
+  const turnUrl = String(import.meta.env.VITE_TURN_URL || '').trim();
+  if (turnUrl) {
+    const turnEntry: RTCIceServer = { urls: turnUrl };
+    const username = String(import.meta.env.VITE_TURN_USERNAME || '').trim();
+    const credential = String(import.meta.env.VITE_TURN_CREDENTIAL || '').trim();
+    if (username) turnEntry.username = username;
+    if (credential) turnEntry.credential = credential;
+    servers.push(turnEntry);
+  }
+  return servers;
+}
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: buildIceServers(),
   iceCandidatePoolSize: 4,
 };
 
@@ -60,14 +74,35 @@ function classifyMicError(err: unknown): { code: MicErrorCode; message: string }
   };
 }
 
+function serializeDescription(desc: RTCSessionDescription | null): RTCSessionDescriptionInit | null {
+  if (!desc || !desc.type || !desc.sdp) return null;
+  return { type: desc.type, sdp: desc.sdp };
+}
+
+function findAudioTransceiver(pc: RTCPeerConnection): RTCRtpTransceiver | null {
+  const list = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+  return (
+    list.find(
+      (t) =>
+        t.receiver?.track?.kind === 'audio' ||
+        t.sender?.track?.kind === 'audio' ||
+        (t.mid !== null && t.receiver?.track?.kind !== 'video'),
+    ) ||
+    list[0] ||
+    null
+  );
+}
+
 export class CoopVoiceChat {
   private cb: VoiceCallbacks;
   private pc: RTCPeerConnection | null = null;
   private localStream: MediaStream | null = null;
   private remoteAudio: HTMLAudioElement;
+  private remoteTrackId: string | null = null;
   private audioCtx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private levelTimer: number | null = null;
+  private disconnectRestartTimer: number | null = null;
   private muted = true;
   private speaking = false;
   private hasPeer = false;
@@ -75,9 +110,12 @@ export class CoopVoiceChat {
   private makingOffer = false;
   private ignoreOffer = false;
   private isSettingRemoteAnswerPending = false;
+  private needsRenegotiation = false;
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private iceRetryCount = 0;
-  private audioTransceiver: RTCRtpTransceiver | null = null;
+  private signalQueue: Promise<void> = Promise.resolve();
+  private micRequestPromise: Promise<{ ok: true } | { ok: false; code: MicErrorCode; message: string }> | null =
+    null;
 
   constructor(callbacks: VoiceCallbacks) {
     this.cb = callbacks;
@@ -88,7 +126,7 @@ export class CoopVoiceChat {
     this.remoteAudio.muted = false;
     this.remoteAudio.volume = 1;
     this.remoteAudio.style.display = 'none';
-    // Attach to DOM so mobile Safari/Chrome allow WebRTC audio playback
+    // Attach to DOM so mobile Safari/Chrome/Android WebView allow WebRTC audio playback
     if (document.body) {
       document.body.appendChild(this.remoteAudio);
     }
@@ -108,6 +146,16 @@ export class CoopVoiceChat {
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         void this.audioCtx.resume();
       }
+      this.remoteAudio.muted = false;
+      this.remoteAudio.volume = 1;
+      if (!this.remoteAudio.srcObject && this.pc) {
+        const liveReceiver = this.pc
+          .getReceivers()
+          .find((r) => r.track && r.track.kind === 'audio' && r.track.readyState === 'live');
+        if (liveReceiver?.track) {
+          this.attachRemoteTrack(liveReceiver.track);
+        }
+      }
       if (this.remoteAudio.srcObject && this.remoteAudio.paused) {
         void this.remoteAudio.play().catch(() => {});
       }
@@ -116,30 +164,86 @@ export class CoopVoiceChat {
     }
   }
 
-  private ensurePeer(): RTCPeerConnection {
-    if (this.pc) return this.pc;
+  private attachRemoteTrack(track: MediaStreamTrack, sourceStream?: MediaStream): void {
+    let stream = sourceStream;
+    if (!stream || !stream.getAudioTracks().some((t) => t.id === track.id)) {
+      stream = new MediaStream([track]);
+    }
+    if (this.remoteTrackId !== track.id || this.remoteAudio.srcObject !== stream) {
+      this.remoteTrackId = track.id;
+      this.remoteAudio.srcObject = stream;
+    }
+    this.remoteAudio.muted = false;
+    this.remoteAudio.volume = 1;
+    track.onunmute = () => {
+      this.remoteAudio.muted = false;
+      this.remoteAudio.volume = 1;
+      void this.remoteAudio.play().catch(() => {});
+    };
+    void this.remoteAudio.play().catch(() => {
+      // Mobile Safari / WebView may wait for next tap; unlockAudio() will resume it
+    });
+  }
+
+  private safeBindStream(sender: RTCRtpSender, stream: MediaStream): void {
+    if (typeof sender.setStreams !== 'function') return;
+    try {
+      sender.setStreams(stream);
+    } catch {
+      // Older WebViews may throw on setStreams while replaceTrack still transmits audio
+    }
+  }
+
+  private ensureAudioTransceiver(pc: RTCPeerConnection): RTCRtpTransceiver | null {
+    const existing = findAudioTransceiver(pc);
+    const localTrack = this.localStream?.getAudioTracks().find((t) => t.readyState === 'live') || null;
+    if (existing) {
+      try {
+        if (existing.direction !== 'sendrecv') {
+          existing.direction = 'sendrecv';
+        }
+      } catch {
+        // Ignore if transceiver is already stopped
+      }
+      return existing;
+    }
+    try {
+      const created = pc.addTransceiver(localTrack ?? 'audio', {
+        direction: 'sendrecv',
+      });
+      if (localTrack && this.localStream) {
+        this.safeBindStream(created.sender, this.localStream);
+      }
+      return created;
+    } catch {
+      if (localTrack && this.localStream) {
+        try {
+          pc.addTrack(localTrack, this.localStream);
+        } catch {
+          // Ignore duplicate track errors
+        }
+      }
+      return findAudioTransceiver(pc);
+    }
+  }
+
+  private ensurePeer(createTransceiver = false): RTCPeerConnection {
+    if (this.pc) {
+      if (createTransceiver) {
+        this.ensureAudioTransceiver(this.pc);
+      }
+      return this.pc;
+    }
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
     this.pc = pc;
     this.iceRetryCount = 0;
 
-    // Ensure an audio transceiver exists so even muted players can hear their teammate immediately
-    try {
-      const localTrack = this.localStream?.getAudioTracks()[0] || null;
-      this.audioTransceiver = pc.addTransceiver(localTrack ?? 'audio', {
-        direction: 'sendrecv',
-      });
-      if (localTrack && this.localStream) {
-        void this.audioTransceiver.sender.setStreams(this.localStream);
-      }
-    } catch {
-      // Fallback for older WebKit builds
-      this.audioTransceiver = null;
-      if (this.localStream) {
-        for (const track of this.localStream.getTracks()) {
-          pc.addTrack(track, this.localStream);
-        }
-      }
+    // Only create the audio transceiver proactively when initiating an offer.
+    // On the answering side, wait for setRemoteDescription(offer) so we reuse the
+    // exact negotiated m-line instead of creating an unmatched duplicate transceiver.
+    if (createTransceiver) {
+      this.ensureAudioTransceiver(pc);
     }
 
     pc.onicecandidate = (e) => {
@@ -149,59 +253,69 @@ export class CoopVoiceChat {
     };
 
     pc.ontrack = (e) => {
-      const stream = e.streams && e.streams[0] ? e.streams[0] : new MediaStream([e.track]);
-      if (this.remoteAudio.srcObject !== stream) {
-        this.remoteAudio.srcObject = stream;
-      }
-      this.remoteAudio.play().catch(() => {
-        // Mobile Safari may wait for the next tap; unlockAudio() will resume it
-      });
+      if (this.pc !== pc || e.track.kind !== 'audio') return;
+      const sourceStream = e.streams && e.streams[0] ? e.streams[0] : undefined;
+      this.attachRemoteTrack(e.track, sourceStream);
       this.cb.onRemoteConnected?.(true);
       this.cb.onLinkStatus?.('connected');
     };
 
-    pc.onnegotiationneeded = async () => {
+    pc.onsignalingstatechange = () => {
+      if (this.pc !== pc) return;
+      if (pc.signalingState === 'stable' && this.needsRenegotiation && this.hasPeer) {
+        this.needsRenegotiation = false;
+        void this.makeOffer();
+      }
+    };
+
+    pc.onnegotiationneeded = () => {
       if (!this.hasPeer || this.pc !== pc) return;
-      await this.makeOffer();
+      // Avoid glare while answering an initial remote offer before remoteDescription is applied
+      if (!pc.remoteDescription && this.isPolite) return;
+      void this.makeOffer();
     };
 
     pc.oniceconnectionstatechange = () => {
       if (this.pc !== pc) return;
       const state = pc.iceConnectionState;
       if (state === 'connected' || state === 'completed') {
+        this.clearDisconnectTimer();
         this.iceRetryCount = 0;
+        this.unlockAudio();
         this.cb.onRemoteConnected?.(true);
         this.cb.onLinkStatus?.('connected');
       } else if (state === 'checking' || state === 'new') {
         if (this.hasPeer) this.cb.onLinkStatus?.('connecting');
       } else if (state === 'failed') {
+        this.clearDisconnectTimer();
         this.cb.onRemoteConnected?.(false);
         this.cb.onLinkStatus?.('failed');
-        if (this.hasPeer && this.iceRetryCount < 2 && typeof pc.restartIce === 'function') {
-          this.iceRetryCount++;
-          try {
-            pc.restartIce();
-            void this.makeOffer({ iceRestart: true });
-          } catch {
-            // Keep failed status visible
-          }
-        }
-      } else if (state === 'disconnected' || state === 'closed') {
+        this.tryRestartIce(pc);
+      } else if (state === 'disconnected') {
         this.cb.onRemoteConnected?.(false);
-        this.cb.onLinkStatus?.(state === 'closed' ? 'idle' : 'connecting');
+        this.cb.onLinkStatus?.('connecting');
+        this.scheduleDisconnectIceRestart(pc);
+      } else if (state === 'closed') {
+        this.clearDisconnectTimer();
+        this.cb.onRemoteConnected?.(false);
+        this.cb.onLinkStatus?.('idle');
       }
     };
 
     pc.onconnectionstatechange = () => {
       if (this.pc !== pc) return;
       if (pc.connectionState === 'connected') {
+        this.clearDisconnectTimer();
+        this.unlockAudio();
         this.cb.onRemoteConnected?.(true);
         this.cb.onLinkStatus?.('connected');
       } else if (pc.connectionState === 'connecting') {
         this.cb.onLinkStatus?.('connecting');
       } else if (pc.connectionState === 'failed') {
+        this.clearDisconnectTimer();
         this.cb.onRemoteConnected?.(false);
         this.cb.onLinkStatus?.('failed');
+        this.tryRestartIce(pc);
       } else if (pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
         this.cb.onRemoteConnected?.(false);
       }
@@ -210,16 +324,67 @@ export class CoopVoiceChat {
     return pc;
   }
 
+  private clearDisconnectTimer(): void {
+    if (this.disconnectRestartTimer !== null) {
+      window.clearTimeout(this.disconnectRestartTimer);
+      this.disconnectRestartTimer = null;
+    }
+  }
+
+  private scheduleDisconnectIceRestart(pc: RTCPeerConnection): void {
+    this.clearDisconnectTimer();
+    this.disconnectRestartTimer = window.setTimeout(() => {
+      this.disconnectRestartTimer = null;
+      if (this.pc !== pc || !this.hasPeer) return;
+      if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+        this.tryRestartIce(pc);
+      }
+    }, 4500);
+  }
+
+  private tryRestartIce(pc: RTCPeerConnection): void {
+    if (!this.hasPeer || this.pc !== pc || this.iceRetryCount >= 3) return;
+    this.iceRetryCount++;
+    try {
+      if (typeof pc.restartIce === 'function') {
+        pc.restartIce();
+      }
+      if (!this.isPolite || pc.signalingState === 'stable') {
+        void this.makeOffer({ iceRestart: true });
+      }
+    } catch {
+      // Keep failed status visible for manual retry
+    }
+  }
+
   /** Called whenever a second player is present/connected in the room. */
-  async onPeerJoined(isPolite: boolean): Promise<void> {
+  async onPeerJoined(isPolite: boolean, forceReset = false): Promise<void> {
     this.isPolite = isPolite;
     this.hasPeer = true;
-    this.resetPeer(true);
-    this.cb.onLinkStatus?.('connecting');
-    this.ensurePeer();
-    // Deterministic initiator (impolite side) kicks off the initial SDP offer so both sides connect immediately
-    if (!this.isPolite) {
+
+    const existing = this.pc;
+    const isBroken =
+      !existing ||
+      forceReset ||
+      existing.iceConnectionState === 'failed' ||
+      existing.iceConnectionState === 'closed' ||
+      existing.connectionState === 'failed' ||
+      existing.connectionState === 'closed';
+
+    if (isBroken) {
+      this.resetPeer(true);
+    }
+
+    const pc = this.ensurePeer(!this.isPolite || forceReset);
+    if (pc.connectionState !== 'connected' && pc.iceConnectionState !== 'connected') {
+      this.cb.onLinkStatus?.('connecting');
+    }
+
+    // Deterministic initiator sends the opening offer; manual forceReset always re-offers so either side can recover
+    if ((!this.isPolite || forceReset) && pc.signalingState === 'stable' && !pc.remoteDescription) {
       await this.makeOffer();
+    } else if (existing && existing === pc && pc.iceConnectionState === 'disconnected') {
+      this.tryRestartIce(pc);
     }
   }
 
@@ -231,6 +396,19 @@ export class CoopVoiceChat {
       this.stopLocalStream();
     }
 
+    if (this.micRequestPromise) {
+      return this.micRequestPromise;
+    }
+
+    this.micRequestPromise = this.acquireMicStreamInternal().finally(() => {
+      this.micRequestPromise = null;
+    });
+    return this.micRequestPromise;
+  }
+
+  private async acquireMicStreamInternal(): Promise<
+    { ok: true } | { ok: false; code: MicErrorCode; message: string }
+  > {
     if (!window.isSecureContext) {
       return {
         ok: false,
@@ -275,6 +453,7 @@ export class CoopVoiceChat {
     this.localStream = stream;
     const track = stream.getAudioTracks()[0];
     if (track) {
+      track.enabled = !this.muted;
       track.onended = () => {
         this.muted = true;
         this.speaking = false;
@@ -291,26 +470,63 @@ export class CoopVoiceChat {
 
   private async attachLocalTrackToPeer(): Promise<void> {
     if (!this.pc || !this.localStream) return;
-    const track = this.localStream.getAudioTracks()[0];
+    const pc = this.pc;
+    const track = this.localStream.getAudioTracks().find((t) => t.readyState === 'live');
     if (!track) return;
 
+    track.enabled = !this.muted;
+
     try {
-      if (this.audioTransceiver) {
-        await this.audioTransceiver.sender.replaceTrack(track);
-        void this.audioTransceiver.sender.setStreams(this.localStream);
+      let transceiver = findAudioTransceiver(pc);
+      let needsOffer = false;
+
+      if (!transceiver) {
+        transceiver = this.ensureAudioTransceiver(pc);
+        needsOffer = true;
+      }
+
+      if (transceiver) {
+        if (transceiver.direction !== 'sendrecv') {
+          try {
+            transceiver.direction = 'sendrecv';
+            needsOffer = true;
+          } catch {
+            needsOffer = true;
+          }
+        }
+        const prevTrack = transceiver.sender.track;
+        if (prevTrack !== track) {
+          await transceiver.sender.replaceTrack(track);
+          this.safeBindStream(transceiver.sender, this.localStream);
+        }
+        // Only renegotiate if the active SDP direction is not already sending audio
+        const curDir = transceiver.currentDirection;
+        if (curDir !== 'sendrecv' && curDir !== 'sendonly') {
+          needsOffer = true;
+        }
       } else {
-        const sender = this.pc.getSenders().find((s) => s.track?.kind === 'audio' || !s.track);
+        const sender = pc.getSenders().find((s) => s.track?.kind === 'audio' || !s.track);
         if (sender) {
           await sender.replaceTrack(track);
+          this.safeBindStream(sender, this.localStream);
+          if (!pc.remoteDescription) needsOffer = true;
         } else {
-          this.pc.addTrack(track, this.localStream);
+          pc.addTrack(track, this.localStream);
+          needsOffer = true;
         }
       }
-      if (this.hasPeer) {
+
+      if (needsOffer && this.hasPeer) {
         await this.makeOffer();
       }
     } catch {
-      // Negotiation will recover on next signal
+      if (this.hasPeer) {
+        this.needsRenegotiation = true;
+        if (pc.signalingState === 'stable') {
+          this.needsRenegotiation = false;
+          void this.makeOffer();
+        }
+      }
     }
   }
 
@@ -318,57 +534,43 @@ export class CoopVoiceChat {
     this.isPolite = isPolite;
     this.unlockAudio();
 
-    if (!this.localStream) {
-      const res = await this.requestMicStream();
-      if (!res.ok) {
-        this.cb.onError(res.message, res.code);
-        return 'error';
-      }
-      this.muted = false;
-      for (const track of this.localStream!.getAudioTracks()) {
-        track.enabled = true;
-      }
-      this.cb.onStateChange(false, this.speaking);
-      return 'on';
-    }
-
-    this.muted = !this.muted;
-    for (const track of this.localStream.getAudioTracks()) {
-      track.enabled = !this.muted;
-    }
     if (this.muted) {
-      this.speaking = false;
-    } else if (this.hasPeer) {
-      // Ensure track is attached if peer was created before unmuting
-      await this.attachLocalTrackToPeer();
+      return this.setMuted(false, isPolite);
     }
-    this.cb.onStateChange(this.muted, this.speaking);
-    return this.muted ? 'off' : 'on';
+    return this.setMuted(true, isPolite);
   }
 
-  /** Explicitly mute or unmute microphone (used when answering/hanging up friend calls). */
+  /** Explicitly mute or unmute microphone (used when answering/hanging up friend calls or mic button). */
   async setMuted(nextMuted: boolean, isPolite: boolean): Promise<MicToggleResult> {
     this.isPolite = isPolite;
     this.unlockAudio();
+
     if (!nextMuted) {
-      if (!this.localStream) {
+      this.muted = false;
+      const hadStream = Boolean(this.localStream?.getAudioTracks().some((t) => t.readyState === 'live'));
+      if (!hadStream) {
         const res = await this.requestMicStream();
         if (!res.ok) {
+          this.muted = true;
+          this.cb.onStateChange(true, false);
           this.cb.onError(res.message, res.code);
           return 'error';
         }
       }
-      this.muted = false;
-      for (const track of this.localStream!.getAudioTracks()) {
-        track.enabled = true;
+      if (this.localStream) {
+        for (const track of this.localStream.getAudioTracks()) {
+          track.enabled = true;
+        }
       }
-      if (this.hasPeer) {
+      // If we already had a live stream before unmuting, make sure it is attached to the active peer
+      if (hadStream && this.hasPeer) {
         await this.attachLocalTrackToPeer();
       }
       this.unlockAudio();
       this.cb.onStateChange(false, this.speaking);
       return 'on';
     }
+
     this.muted = true;
     this.speaking = false;
     if (this.localStream) {
@@ -381,20 +583,44 @@ export class CoopVoiceChat {
   }
 
   async makeOffer(options?: RTCOfferOptions): Promise<void> {
-    const pc = this.ensurePeer();
-    if (!this.hasPeer || this.makingOffer) return;
+    if (!this.hasPeer) return;
+    const pc = this.ensurePeer(true);
+    if (this.makingOffer || pc.signalingState !== 'stable') {
+      this.needsRenegotiation = true;
+      return;
+    }
     try {
       this.makingOffer = true;
-      await pc.setLocalDescription(await pc.createOffer(options));
-      this.cb.onSignal({ kind: 'sdp', sdp: pc.localDescription });
+      this.needsRenegotiation = false;
+      this.ensureAudioTransceiver(pc);
+      const offer = await pc.createOffer(options);
+      if (this.pc !== pc || pc.signalingState !== 'stable') {
+        this.needsRenegotiation = true;
+        return;
+      }
+      await pc.setLocalDescription(offer);
+      const payload = serializeDescription(pc.localDescription);
+      if (payload) {
+        this.cb.onSignal({ kind: 'sdp', sdp: payload });
+      }
     } catch {
-      // Ignore transient signaling race; Perfect Negotiation recovers
+      // Ignore transient signaling race; Perfect Negotiation recovers when signalingState stabilizes
+      this.needsRenegotiation = true;
     } finally {
       this.makingOffer = false;
     }
   }
 
-  async handleSignal(rawSignal: unknown): Promise<void> {
+  handleSignal(rawSignal: unknown): Promise<void> {
+    this.signalQueue = this.signalQueue
+      .then(() => this.processSignal(rawSignal))
+      .catch(() => {
+        this.isSettingRemoteAnswerPending = false;
+      });
+    return this.signalQueue;
+  }
+
+  private async processSignal(rawSignal: unknown): Promise<void> {
     const signal = rawSignal as {
       kind?: string;
       sdp?: RTCSessionDescriptionInit;
@@ -403,7 +629,9 @@ export class CoopVoiceChat {
     if (!signal || !signal.kind) return;
 
     this.hasPeer = true;
-    const pc = this.ensurePeer();
+    // Do NOT proactively addTransceiver when receiving an incoming offer/ICE signal;
+    // wait for setRemoteDescription(offer) so we reuse the negotiated m-line cleanly.
+    const pc = this.ensurePeer(false);
 
     try {
       if (signal.kind === 'sdp' && signal.sdp) {
@@ -418,6 +646,10 @@ export class CoopVoiceChat {
           return;
         }
 
+        if (offerCollision && this.isPolite && pc.signalingState !== 'stable') {
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+        }
+
         this.isSettingRemoteAnswerPending = desc.type === 'answer';
         await pc.setRemoteDescription(desc);
         this.isSettingRemoteAnswerPending = false;
@@ -430,8 +662,32 @@ export class CoopVoiceChat {
         }
 
         if (desc.type === 'offer') {
+          // Ensure the negotiated audio transceiver allows sending AND receiving,
+          // and attach our local mic track if we already hold mic permission.
+          const transceiver = findAudioTransceiver(pc) || this.ensureAudioTransceiver(pc);
+          if (transceiver) {
+            try {
+              if (transceiver.direction !== 'sendrecv') {
+                transceiver.direction = 'sendrecv';
+              }
+            } catch {
+              // Ignore if stopped
+            }
+            const localTrack = this.localStream?.getAudioTracks().find((t) => t.readyState === 'live');
+            if (localTrack && this.localStream) {
+              localTrack.enabled = !this.muted;
+              if (transceiver.sender.track !== localTrack) {
+                await transceiver.sender.replaceTrack(localTrack);
+                this.safeBindStream(transceiver.sender, this.localStream);
+              }
+            }
+          }
+
           await pc.setLocalDescription(await pc.createAnswer());
-          this.cb.onSignal({ kind: 'sdp', sdp: pc.localDescription });
+          const payload = serializeDescription(pc.localDescription);
+          if (payload) {
+            this.cb.onSignal({ kind: 'sdp', sdp: payload });
+          }
         }
       } else if (signal.kind === 'ice' && signal.candidate) {
         try {
@@ -486,7 +742,7 @@ export class CoopVoiceChat {
         let sum = 0;
         for (let i = 0; i < data.length; i++) sum += data[i];
         const avg = sum / data.length;
-        const nowSpeaking = avg > 18;
+        const nowSpeaking = avg > 14;
         if (nowSpeaking !== this.speaking) {
           this.speaking = nowSpeaking;
           this.cb.onStateChange(this.muted, nowSpeaking);
@@ -514,17 +770,20 @@ export class CoopVoiceChat {
   }
 
   resetPeer(keepHasPeer = false): void {
+    this.clearDisconnectTimer();
     this.pendingCandidates = [];
     this.makingOffer = false;
     this.ignoreOffer = false;
     this.isSettingRemoteAnswerPending = false;
-    this.audioTransceiver = null;
+    this.needsRenegotiation = false;
+    this.remoteTrackId = null;
     if (!keepHasPeer) {
       this.hasPeer = false;
     }
     if (this.pc) {
       this.pc.onicecandidate = null;
       this.pc.ontrack = null;
+      this.pc.onsignalingstatechange = null;
       this.pc.onnegotiationneeded = null;
       this.pc.oniceconnectionstatechange = null;
       this.pc.onconnectionstatechange = null;

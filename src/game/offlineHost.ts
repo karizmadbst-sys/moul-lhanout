@@ -16,17 +16,23 @@ type MsgListener = (msg: Record<string, unknown>) => void;
 
 interface HostPlayer {
   id: string;
+  sessionId?: string;
   name: string;
   role: PlayerRole;
   isHost: boolean;
   connected: boolean;
+  disconnectedAt: number | null;
   voiceMuted: boolean;
   voiceSpeaking: boolean;
   location: PlayerLocation;
   color: string;
   phoneNumber: string;
   lastPose: PlayerPosePayload | null;
+  lastPoseSeq: number;
+  lastPoseTs: number;
 }
+
+const OFFLINE_RECONNECT_GRACE_MS = 45_000;
 
 interface HostCustomer extends SyncCustomerSnapshot {
   enterTimer: number;
@@ -534,7 +540,11 @@ export class OfflineP2PHost {
   private customerIdSeq = 1;
   private lastArchId = '';
   private onFailed?: (message: string) => void;
+  private onNeedRelay?: () => void;
+  private onChannelOpen?: () => void;
+  private externalSend: ((payload: Record<string, unknown>) => void) | null = null;
   private handshakeTimer: number | null = null;
+  private disconnectGraceTimer: number | null = null;
   private displayCode = 'LOCAL';
 
   constructor(
@@ -544,6 +554,8 @@ export class OfflineP2PHost {
       onReady: () => void;
       onDisconnect: () => void;
       onFailed?: (message: string) => void;
+      onNeedRelay?: () => void;
+      onChannelOpen?: () => void;
       displayCode?: string;
     },
   ) {
@@ -551,6 +563,8 @@ export class OfflineP2PHost {
     this.onReady = opts.onReady;
     this.onDisconnect = opts.onDisconnect;
     this.onFailed = opts.onFailed;
+    this.onNeedRelay = opts.onNeedRelay;
+    this.onChannelOpen = opts.onChannelOpen;
     if (opts.displayCode) {
       this.displayCode = opts.displayCode;
     }
@@ -560,12 +574,15 @@ export class OfflineP2PHost {
       role: 'cashier',
       isHost: true,
       connected: true,
+      disconnectedAt: null,
       voiceMuted: true,
       voiceSpeaking: false,
       location: 'shop',
       color: '#1b6548',
       phoneNumber: genMoroccanPhone([]),
       lastPose: null,
+      lastPoseSeq: 0,
+      lastPoseTs: 0,
     };
   }
 
@@ -607,37 +624,54 @@ export class OfflineP2PHost {
     this.close();
     this.closed = false;
 
-    const pc = new RTCPeerConnection(
-      useStun
-        ? {
-            iceServers: [
-              { urls: 'stun:stun.l.google.com:19302' },
-              { urls: 'stun:stun1.l.google.com:19302' },
-            ],
-          }
-        : { iceServers: [] },
-    );
+    const iceServers: RTCIceServer[] = useStun
+      ? [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+          { urls: 'stun:stun2.l.google.com:19302' },
+          { urls: 'stun:stun3.l.google.com:19302' },
+        ]
+      : [];
+    if (useStun) {
+      const turnUrl = String(import.meta.env.VITE_TURN_URL || '').trim();
+      if (turnUrl) {
+        const entry: RTCIceServer = { urls: turnUrl };
+        const user = String(import.meta.env.VITE_TURN_USERNAME || '').trim();
+        const cred = String(import.meta.env.VITE_TURN_CREDENTIAL || '').trim();
+        if (user) entry.username = user;
+        if (cred) entry.credential = cred;
+        iceServers.push(entry);
+      }
+    }
+    const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
     const dc = pc.createDataChannel('moul-lhanout', { ordered: true });
     this.bindChannel(dc);
 
     pc.onconnectionstatechange = () => {
       if (this.closed) return;
-      if (pc.connectionState === 'failed') {
-        if (!this.guestPlayer) {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        if (this.onNeedRelay) {
           this.clearHandshakeTimer();
-          this.onFailed?.('تعذر ربط الجهازين — تأكد من الإنترنت أو عاود جرب بكود جديد.');
-        } else {
-          this.handlePeerLost();
+          this.onNeedRelay();
+          return;
         }
-      } else if (pc.connectionState === 'closed' && this.guestPlayer) {
+        if (pc.connectionState === 'failed') {
+          if (!this.guestPlayer) {
+            this.clearHandshakeTimer();
+            this.onFailed?.('تعذر ربط الجهازين — تأكد من الإنترنت أو عاود جرب بكود جديد.');
+          } else {
+            this.handlePeerLost();
+          }
+        }
+      } else if (pc.connectionState === 'closed' && this.guestPlayer && !this.externalSend) {
         this.handlePeerLost();
       }
     };
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, useStun ? 3200 : 2500);
+    await waitForIceGathering(pc, useStun ? 5000 : 2500);
 
     if (!pc.localDescription) {
       throw new Error('ما قدرناش نصاوبو البيت. تأكد من الاتصال وعاود جرب.');
@@ -663,10 +697,14 @@ export class OfflineP2PHost {
     await this.pc.setRemoteDescription({ type: 'answer', sdp: parsed.sdp });
     this.clearHandshakeTimer();
     this.handshakeTimer = window.setTimeout(() => {
-      if (this.closed || this.guestPlayer) return;
+      if (this.closed || this.hasOpenDataChannel) return;
       this.handshakeTimer = null;
-      this.onFailed?.('تعطل ربط صاحبك — تأكد من الإنترنت وعاود جرب.');
-    }, 15_000);
+      if (this.onNeedRelay) {
+        this.onNeedRelay();
+      } else if (!this.guestPlayer) {
+        this.onFailed?.('تعطل ربط صاحبك — تأكد من الإنترنت وعاود جرب.');
+      }
+    }, 6000);
   }
 
   async acceptAnswerCode(answerCode: string): Promise<void> {
@@ -693,6 +731,7 @@ export class OfflineP2PHost {
     dc.onopen = () => {
       if (this.closed) return;
       this.clearHandshakeTimer();
+      this.onChannelOpen?.();
       this.onReady();
       this.startTickLoop();
     };
@@ -704,49 +743,174 @@ export class OfflineP2PHost {
       } catch {
         return;
       }
-      if (!this.guestPlayer && msg.type === 'room:join') {
-        this.registerGuest(msg.name);
-        return;
-      }
-      if (this.guestPlayer) {
-        this.handleMessage(this.guestPlayer, msg);
-      }
+      this.receiveExternalMessage(msg);
     };
     dc.onclose = () => {
       if (this.closed) return;
+      if (this.externalSend) return;
+      if (this.onNeedRelay) {
+        this.onNeedRelay();
+        return;
+      }
       this.handlePeerLost();
     };
     dc.onerror = () => {
-      // onclose fires cleanly if channel drops
+      // onclose or connectionState fires cleanly if channel drops
     };
   }
 
+  get hasOpenDataChannel(): boolean {
+    return Boolean(this.dc && this.dc.readyState === 'open');
+  }
+
+  setExternalTransport(fn: ((payload: Record<string, unknown>) => void) | null): void {
+    this.externalSend = fn;
+    if (fn) {
+      this.startTickLoop();
+    }
+  }
+
+  receiveExternalMessage(msg: Record<string, unknown>): void {
+    if (this.closed) return;
+    if (msg.type === 'room:join') {
+      this.registerGuest(msg.name, msg.sessionId);
+      return;
+    }
+    if (this.guestPlayer) {
+      this.handleMessage(this.guestPlayer, msg);
+    }
+  }
+
+  private clearDisconnectGraceTimer(): void {
+    if (this.disconnectGraceTimer !== null) {
+      window.clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+  }
+
   private handlePeerLost(): void {
-    if (this.guestPlayer && this.guestPlayer.connected) {
-      this.guestPlayer.connected = false;
-      this.emitToast(`تقطع الاتصال مع ${this.guestPlayer.name}.`, 'warn');
+    const guest = this.guestPlayer;
+    if (guest && guest.connected) {
+      guest.connected = false;
+      guest.disconnectedAt = Date.now();
+      guest.voiceSpeaking = false;
+      this.emitToast(`تقطع الاتصال مع ${guest.name}.`, 'warn');
       this.emitRoomState();
+      this.clearDisconnectGraceTimer();
+      const targetId = guest.id;
+      this.disconnectGraceTimer = window.setTimeout(() => {
+        this.disconnectGraceTimer = null;
+        if (
+          this.closed ||
+          !this.guestPlayer ||
+          this.guestPlayer.id !== targetId ||
+          this.guestPlayer.connected
+        ) {
+          return;
+        }
+        this.removeGuest('timeout');
+      }, OFFLINE_RECONNECT_GRACE_MS);
     }
     this.onDisconnect();
+  }
+
+  private removeGuest(reason: 'left' | 'timeout'): void {
+    const guest = this.guestPlayer;
+    if (!guest) return;
+    this.clearDisconnectGraceTimer();
+    this.guestPlayer = null;
+    guest.connected = false;
+    guest.disconnectedAt = null;
+    guest.voiceSpeaking = false;
+    guest.lastPose = null;
+    guest.lastPoseSeq = 0;
+    guest.lastPoseTs = 0;
+    this.hostPlayer.isHost = true;
+    this.hostPlayer.role = 'cashier';
+    this.sendTo(this.hostPlayer, { type: 'call:ended', byName: guest.name });
+    this.broadcast({
+      type: 'player:removed',
+      playerId: guest.id,
+      name: guest.name,
+      reason,
+    });
+    this.emitRoomState();
+    this.emitToast(
+      reason === 'timeout'
+        ? `⏱️ ${guest.name} ما رجعش وتفصل من البيت.`
+        : `👋 ${guest.name} خرج من البيت.`,
+      'warn',
+    );
+  }
+
+  hostLeave(): void {
+    if (this.closed) return;
+    if (this.guestPlayer) {
+      this.sendTo(this.guestPlayer, {
+        type: 'player:removed',
+        playerId: this.hostPlayer.id,
+        name: this.hostPlayer.name,
+        reason: 'left',
+      });
+      this.sendTo(this.guestPlayer, {
+        type: 'room:leave',
+        playerId: this.hostPlayer.id,
+        name: this.hostPlayer.name,
+      });
+    }
+    this.close();
   }
 
   private players(): HostPlayer[] {
     return this.guestPlayer ? [this.hostPlayer, this.guestPlayer] : [this.hostPlayer];
   }
 
-  private registerGuest(name: unknown): void {
+  private registerGuest(name: unknown, rawSessionId?: unknown): void {
+    const cleanName = sanitizeName(name, 'صاحبي');
+    const sessionId = rawSessionId ? String(rawSessionId).slice(0, 64) : undefined;
+
+    if (this.guestPlayer) {
+      const sameSession = Boolean(
+        sessionId && this.guestPlayer.sessionId && this.guestPlayer.sessionId === sessionId,
+      );
+      const sameDisconnectedName =
+        !this.guestPlayer.connected && this.guestPlayer.name === cleanName;
+      if (sameSession || sameDisconnectedName) {
+        this.clearDisconnectGraceTimer();
+        this.guestPlayer.connected = true;
+        this.guestPlayer.disconnectedAt = null;
+        this.guestPlayer.name = cleanName;
+        if (sessionId) this.guestPlayer.sessionId = sessionId;
+        const room = this.serializeRoom();
+        const state = this.serializeGame();
+        this.sendTo(this.guestPlayer, {
+          type: 'room:joined',
+          playerId: this.guestPlayer.id,
+          room,
+          state,
+        });
+        this.emitRoomState();
+        this.emitToast(`🔄 ${this.guestPlayer.name} رجع للبيت!`, 'good');
+      }
+      return;
+    }
+
     const guest: HostPlayer = {
       id: genId(),
-      name: sanitizeName(name, 'صاحبي'),
+      sessionId,
+      name: cleanName,
       role: this.hostPlayer.role === 'cashier' ? 'helper' : 'cashier',
       isHost: false,
       connected: true,
+      disconnectedAt: null,
       voiceMuted: true,
       voiceSpeaking: false,
       location: 'shop',
       color: '#b84a2d',
       phoneNumber: genMoroccanPhone([this.hostPlayer.phoneNumber]),
       lastPose: null,
+      lastPoseSeq: 0,
+      lastPoseTs: 0,
     };
     this.guestPlayer = guest;
 
@@ -788,9 +952,13 @@ export class OfflineP2PHost {
     if (this.dc && this.dc.readyState === 'open') {
       try {
         this.dc.send(JSON.stringify(payload));
+        return;
       } catch {
-        // Ignore broken data channel
+        // Fall through to external relay if data channel broke mid-send
       }
+    }
+    if (this.externalSend) {
+      this.externalSend(payload);
     }
   }
 
@@ -1116,12 +1284,27 @@ export class OfflineP2PHost {
 
   private handleMessage(player: HostPlayer, msg: Record<string, unknown>): void {
     const type = String(msg.type || '');
-    const peer = this.players().find((p) => p.id !== player.id) || null;
 
     if (type === 'room:leave') {
-      this.close();
+      if (player.isHost) {
+        this.hostLeave();
+      } else {
+        this.removeGuest('left');
+      }
       return;
     }
+
+    if (!this.players().some((p) => p.id === player.id)) {
+      return;
+    }
+    if (!player.isHost && !player.connected) {
+      this.clearDisconnectGraceTimer();
+      player.connected = true;
+      player.disconnectedAt = null;
+      this.emitRoomState();
+    }
+
+    const peer = this.players().find((p) => p.id !== player.id) || null;
 
     if (type === 'room:swap_roles') {
       if (!this.guestPlayer) return;
@@ -1154,6 +1337,18 @@ export class OfflineP2PHost {
     }
 
     if (type === 'player:pose') {
+      const rawSeq = Number(msg.seq);
+      const seq = Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : 0;
+      const rawTs = Number(msg.ts);
+      const ts = Number.isFinite(rawTs) && rawTs > 0 ? Math.trunc(rawTs) : Date.now();
+      if (
+        seq > 0 &&
+        player.lastPoseSeq > 0 &&
+        seq <= player.lastPoseSeq &&
+        !(ts > player.lastPoseTs + 1500)
+      ) {
+        return;
+      }
       const loc: PlayerLocation = msg.location === 'home' ? 'home' : 'shop';
       if (player.location !== loc) {
         player.location = loc;
@@ -1174,7 +1369,16 @@ export class OfflineP2PHost {
               .slice(0, 3)
           : [],
         moving: Boolean(msg.moving),
+        ts,
+        vx: safeNum(msg.vx, 0, -10, 10),
+        vz: safeNum(msg.vz, 0, -10, 10),
+        speed: safeNum(msg.speed, 0, 0, 10),
       };
+      if (seq > 0) {
+        pose.seq = seq;
+        player.lastPoseSeq = seq;
+      }
+      player.lastPoseTs = ts;
       player.lastPose = pose;
       this.broadcast({ type: 'peer:pose', pose }, player.id);
       return;
@@ -1540,6 +1744,7 @@ export class OfflineP2PHost {
   close(): void {
     this.closed = true;
     this.clearHandshakeTimer();
+    this.clearDisconnectGraceTimer();
     this.stopTickLoop();
     try {
       this.dc?.close();
@@ -1562,22 +1767,62 @@ export class OfflineP2PGuest {
   private onMessage: MsgListener;
   private onDisconnect: () => void;
   private onFailed?: (message: string) => void;
+  private onNeedRelay?: () => void;
+  private onChannelOpen?: () => void;
+  private externalSend: ((payload: Record<string, unknown>) => void) | null = null;
+  private handshakeTimer: number | null = null;
   private guestName: string;
+  private sessionId: string;
   private closed = false;
   private connectedOnce = false;
+  private joinedSent = false;
 
   constructor(
     guestName: string,
     opts: {
+      sessionId?: string;
       onMessage: MsgListener;
       onDisconnect: () => void;
       onFailed?: (message: string) => void;
+      onNeedRelay?: () => void;
+      onChannelOpen?: () => void;
     },
   ) {
     this.guestName = sanitizeName(guestName, 'صاحبي');
+    this.sessionId = opts.sessionId ? String(opts.sessionId).slice(0, 64) : genId();
     this.onMessage = opts.onMessage;
     this.onDisconnect = opts.onDisconnect;
     this.onFailed = opts.onFailed;
+    this.onNeedRelay = opts.onNeedRelay;
+    this.onChannelOpen = opts.onChannelOpen;
+  }
+
+  get hasOpenDataChannel(): boolean {
+    return Boolean(this.dc && this.dc.readyState === 'open');
+  }
+
+  setExternalTransport(fn: ((payload: Record<string, unknown>) => void) | null): void {
+    this.externalSend = fn;
+    if (fn && !this.joinedSent) {
+      this.joinedSent = true;
+      this.send({ type: 'room:join', name: this.guestName, sessionId: this.sessionId });
+    }
+  }
+
+  receiveExternalMessage(msg: Record<string, unknown>): void {
+    if (this.closed) return;
+    if (msg.type === 'room:joined') {
+      this.connectedOnce = true;
+      this.joinedSent = true;
+    }
+    this.onMessage(msg);
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer !== null) {
+      window.clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
   }
 
   async createAnswerFromOffer(offerCode: string): Promise<string> {
@@ -1607,17 +1852,28 @@ export class OfflineP2PGuest {
     }
     this.close();
     this.closed = false;
+    this.joinedSent = false;
 
-    const pc = new RTCPeerConnection(
-      useStun
-        ? {
-            iceServers: [
-              { urls: 'stun:stun.l.google.com:19302' },
-              { urls: 'stun:stun1.l.google.com:19302' },
-            ],
-          }
-        : { iceServers: [] },
-    );
+    const iceServers: RTCIceServer[] = useStun
+      ? [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+          { urls: 'stun:stun2.l.google.com:19302' },
+          { urls: 'stun:stun3.l.google.com:19302' },
+        ]
+      : [];
+    if (useStun) {
+      const turnUrl = String(import.meta.env.VITE_TURN_URL || '').trim();
+      if (turnUrl) {
+        const entry: RTCIceServer = { urls: turnUrl };
+        const user = String(import.meta.env.VITE_TURN_USERNAME || '').trim();
+        const cred = String(import.meta.env.VITE_TURN_CREDENTIAL || '').trim();
+        if (user) entry.username = user;
+        if (cred) entry.credential = cred;
+        iceServers.push(entry);
+      }
+    }
+    const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
 
     pc.ondatachannel = (ev) => {
@@ -1626,33 +1882,50 @@ export class OfflineP2PGuest {
       this.dc = dc;
       dc.onopen = () => {
         if (this.closed) return;
+        this.clearHandshakeTimer();
         this.connectedOnce = true;
-        this.send({ type: 'room:join', name: this.guestName });
+        this.onChannelOpen?.();
+        if (!this.joinedSent) {
+          this.joinedSent = true;
+          this.send({ type: 'room:join', name: this.guestName, sessionId: this.sessionId });
+        }
       };
       dc.onmessage = (msgEv) => {
         if (this.closed) return;
         try {
           const parsed = JSON.parse(String(msgEv.data)) as Record<string, unknown>;
-          this.onMessage(parsed);
+          this.receiveExternalMessage(parsed);
         } catch {
           // Ignore malformed message
         }
       };
       dc.onclose = () => {
         if (this.closed) return;
+        if (this.externalSend) return;
+        if (this.onNeedRelay) {
+          this.onNeedRelay();
+          return;
+        }
         this.onDisconnect();
       };
     };
 
     pc.onconnectionstatechange = () => {
       if (this.closed) return;
-      if (pc.connectionState === 'failed') {
-        if (!this.connectedOnce) {
-          this.onFailed?.('تعذر الاتصال بصاحبك — تأكد من الإنترنت أو عاود جرب.');
-        } else {
-          this.onDisconnect();
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        if (this.onNeedRelay) {
+          this.clearHandshakeTimer();
+          this.onNeedRelay();
+          return;
         }
-      } else if (pc.connectionState === 'closed' && this.connectedOnce) {
+        if (pc.connectionState === 'failed') {
+          if (!this.connectedOnce) {
+            this.onFailed?.('تعذر الاتصال بصاحبك — تأكد من الإنترنت أو عاود جرب.');
+          } else {
+            this.onDisconnect();
+          }
+        }
+      } else if (pc.connectionState === 'closed' && this.connectedOnce && !this.externalSend) {
         this.onDisconnect();
       }
     };
@@ -1660,7 +1933,16 @@ export class OfflineP2PGuest {
     await pc.setRemoteDescription(desc);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    await waitForIceGathering(pc, useStun ? 3200 : 2500);
+    await waitForIceGathering(pc, useStun ? 5000 : 2500);
+
+    if (useStun) {
+      this.clearHandshakeTimer();
+      this.handshakeTimer = window.setTimeout(() => {
+        if (this.closed || this.hasOpenDataChannel) return;
+        this.handshakeTimer = null;
+        this.onNeedRelay?.();
+      }, 6000);
+    }
 
     if (!pc.localDescription) {
       throw new Error('ما قدرناش نكملو الاتصال. عاود جرب.');
@@ -1672,9 +1954,13 @@ export class OfflineP2PGuest {
     if (this.dc && this.dc.readyState === 'open') {
       try {
         this.dc.send(JSON.stringify(payload));
+        return;
       } catch {
-        // Ignore broken data channel
+        // Fall through to external relay if data channel broke mid-send
       }
+    }
+    if (this.externalSend) {
+      this.externalSend(payload);
     }
   }
 
