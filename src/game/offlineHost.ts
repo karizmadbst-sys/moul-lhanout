@@ -535,6 +535,7 @@ export class OfflineP2PHost {
   private lastArchId = '';
   private onFailed?: (message: string) => void;
   private handshakeTimer: number | null = null;
+  private displayCode = 'LOCAL';
 
   constructor(
     hostName: string,
@@ -543,12 +544,16 @@ export class OfflineP2PHost {
       onReady: () => void;
       onDisconnect: () => void;
       onFailed?: (message: string) => void;
+      displayCode?: string;
     },
   ) {
     this.onLocal = opts.onLocal;
     this.onReady = opts.onReady;
     this.onDisconnect = opts.onDisconnect;
     this.onFailed = opts.onFailed;
+    if (opts.displayCode) {
+      this.displayCode = opts.displayCode;
+    }
     this.hostPlayer = {
       id: genId(),
       name: sanitizeName(hostName, 'مول الحانوت'),
@@ -564,18 +569,54 @@ export class OfflineP2PHost {
     };
   }
 
+  setRoomCode(code: string): void {
+    this.displayCode = code || 'LOCAL';
+  }
+
+  emitHostLobby(): void {
+    if (this.closed || this.joinedEmitted) return;
+    this.joinedEmitted = true;
+    this.onReady();
+    this.startTickLoop();
+    this.sendTo(this.hostPlayer, {
+      type: 'room:joined',
+      playerId: this.hostPlayer.id,
+      room: this.serializeRoom(),
+      state: this.serializeGame(),
+    });
+  }
+
   get myId(): string {
     return this.hostPlayer.id;
   }
 
   async createOfferCode(): Promise<string> {
+    const desc = await this.createOfferDesc(false);
+    return encodeP2PSignal('offer', desc);
+  }
+
+  async createRawOffer(useStun = true): Promise<string> {
+    const desc = await this.createOfferDesc(useStun);
+    return JSON.stringify({ type: desc.type || 'offer', sdp: desc.sdp || '' });
+  }
+
+  private async createOfferDesc(useStun: boolean): Promise<RTCSessionDescriptionInit> {
     if (typeof RTCPeerConnection === 'undefined') {
-      throw new Error('هاد الجهاز ما كيدعمش الربط المباشر أوفلاين (WebRTC).');
+      throw new Error('هاد الجهاز ما كيدعمش الاتصال المباشر (WebRTC).');
     }
     this.close();
     this.closed = false;
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection(
+      useStun
+        ? {
+            iceServers: [
+              { urls: 'stun:stun.l.google.com:19302' },
+              { urls: 'stun:stun1.l.google.com:19302' },
+            ],
+          }
+        : { iceServers: [] },
+    );
     this.pc = pc;
     const dc = pc.createDataChannel('moul-lhanout', { ordered: true });
     this.bindChannel(dc);
@@ -583,27 +624,25 @@ export class OfflineP2PHost {
     pc.onconnectionstatechange = () => {
       if (this.closed) return;
       if (pc.connectionState === 'failed') {
-        if (!this.joinedEmitted) {
+        if (!this.guestPlayer) {
           this.clearHandshakeTimer();
-          this.onFailed?.(
-            'ما قدرناش نربطو الجهازين! تأكد أنكم على نفس الويفي أو نقطة الاتصال (Hotspot) وعاود جرب.',
-          );
+          this.onFailed?.('تعذر ربط الجهازين — تأكد من الإنترنت أو عاود جرب بكود جديد.');
         } else {
           this.handlePeerLost();
         }
-      } else if (pc.connectionState === 'closed' && this.joinedEmitted) {
+      } else if (pc.connectionState === 'closed' && this.guestPlayer) {
         this.handlePeerLost();
       }
     };
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    await waitForIceGathering(pc, 2500);
+    await waitForIceGathering(pc, useStun ? 3200 : 2500);
 
     if (!pc.localDescription) {
-      throw new Error('ما قدرناش نولدو كود الأوفلاين. تأكد من الويفي أو نقطة الاتصال.');
+      throw new Error('ما قدرناش نصاوبو البيت. تأكد من الاتصال وعاود جرب.');
     }
-    return encodeP2PSignal('offer', pc.localDescription);
+    return pc.localDescription;
   }
 
   private clearHandshakeTimer(): void {
@@ -613,18 +652,35 @@ export class OfflineP2PHost {
     }
   }
 
+  async acceptRawAnswer(rawAnswer: string): Promise<void> {
+    if (!this.pc) {
+      throw new Error('البيت ما بقاش مفتوح.');
+    }
+    const parsed = JSON.parse(rawAnswer) as RTCSessionDescriptionInit;
+    if (!parsed || typeof parsed.sdp !== 'string' || !parsed.sdp.includes('v=0')) {
+      throw new Error('بيانات الاتصال غير صالحة.');
+    }
+    await this.pc.setRemoteDescription({ type: 'answer', sdp: parsed.sdp });
+    this.clearHandshakeTimer();
+    this.handshakeTimer = window.setTimeout(() => {
+      if (this.closed || this.guestPlayer) return;
+      this.handshakeTimer = null;
+      this.onFailed?.('تعطل ربط صاحبك — تأكد من الإنترنت وعاود جرب.');
+    }, 15_000);
+  }
+
   async acceptAnswerCode(answerCode: string): Promise<void> {
     if (!this.pc) {
       throw new Error('صاوب كود العرض (Host) بعدا!');
     }
     const { kind, desc } = await decodeP2PSignal(answerCode);
     if (kind !== 'answer') {
-      throw new Error('هادا ماشي كود الرد! خاصك تحط الكود ديال صاحبك (لي كيبدا بـ ANS).');
+      throw new Error('هادا ماشي كود الرد! خاصك تحط كود صاحبك (A2:...).');
     }
     await this.pc.setRemoteDescription(desc);
     this.clearHandshakeTimer();
     this.handshakeTimer = window.setTimeout(() => {
-      if (this.closed || this.joinedEmitted) return;
+      if (this.closed || this.guestPlayer) return;
       this.handshakeTimer = null;
       this.onFailed?.(
         'تعطل الربط بين الجهازين! تأكد أنكم بجوج فنفس الويفي أو نقطة الاتصال (Hotspot) وعاود جرب.',
@@ -747,7 +803,7 @@ export class OfflineP2PHost {
 
   private serializeRoom(): CoopRoomState {
     return {
-      code: 'LOCAL',
+      code: this.displayCode,
       started: this.started,
       players: this.players().map((p) => ({
         id: p.id,
@@ -1525,17 +1581,43 @@ export class OfflineP2PGuest {
   }
 
   async createAnswerFromOffer(offerCode: string): Promise<string> {
-    if (typeof RTCPeerConnection === 'undefined') {
-      throw new Error('هاد الجهاز ما كيدعمش الربط المباشر أوفلاين (WebRTC).');
-    }
     const { kind, desc } = await decodeP2PSignal(offerCode);
     if (kind !== 'offer') {
-      throw new Error('هادا ماشي كود الدعوة! خاصك تحط كود صاحبك (لي كيبدا بـ OFF).');
+      throw new Error('هادا ماشي كود الدعوة! خاصك تحط كود صاحبك (O2:...).');
+    }
+    const answerDesc = await this.createAnswerDesc(desc, false);
+    return encodeP2PSignal('answer', answerDesc);
+  }
+
+  async createRawAnswer(rawOffer: string, useStun = true): Promise<string> {
+    const parsed = JSON.parse(rawOffer) as RTCSessionDescriptionInit;
+    if (!parsed || typeof parsed.sdp !== 'string' || !parsed.sdp.includes('v=0')) {
+      throw new Error('بيانات الغرفة غير صالحة.');
+    }
+    const answerDesc = await this.createAnswerDesc({ type: 'offer', sdp: parsed.sdp }, useStun);
+    return JSON.stringify({ type: answerDesc.type || 'answer', sdp: answerDesc.sdp || '' });
+  }
+
+  private async createAnswerDesc(
+    desc: RTCSessionDescriptionInit,
+    useStun: boolean,
+  ): Promise<RTCSessionDescriptionInit> {
+    if (typeof RTCPeerConnection === 'undefined') {
+      throw new Error('هاد الجهاز ما كيدعمش الاتصال المباشر (WebRTC).');
     }
     this.close();
     this.closed = false;
 
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection(
+      useStun
+        ? {
+            iceServers: [
+              { urls: 'stun:stun.l.google.com:19302' },
+              { urls: 'stun:stun1.l.google.com:19302' },
+            ],
+          }
+        : { iceServers: [] },
+    );
     this.pc = pc;
 
     pc.ondatachannel = (ev) => {
@@ -1566,9 +1648,7 @@ export class OfflineP2PGuest {
       if (this.closed) return;
       if (pc.connectionState === 'failed') {
         if (!this.connectedOnce) {
-          this.onFailed?.(
-            'ما قدرناش نربطو الجهازين! تأكد أنكم على نفس الويفي أو نقطة الاتصال (Hotspot) وعاود جرب.',
-          );
+          this.onFailed?.('تعذر الاتصال بصاحبك — تأكد من الإنترنت أو عاود جرب.');
         } else {
           this.onDisconnect();
         }
@@ -1580,12 +1660,12 @@ export class OfflineP2PGuest {
     await pc.setRemoteDescription(desc);
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    await waitForIceGathering(pc, 2500);
+    await waitForIceGathering(pc, useStun ? 3200 : 2500);
 
     if (!pc.localDescription) {
-      throw new Error('ما قدرناش نولدو كود الرد. تأكد أنكم على نفس الويفي أو نقطة الاتصال.');
+      throw new Error('ما قدرناش نكملو الاتصال. عاود جرب.');
     }
-    return encodeP2PSignal('answer', pc.localDescription);
+    return pc.localDescription;
   }
 
   send(payload: Record<string, unknown>): void {

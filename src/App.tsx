@@ -27,13 +27,7 @@ import {
 } from './components/TouchLayoutEditor';
 import { shopAudio } from './game/audio';
 import { MoulLhanoutEngine } from './game/engine';
-import {
-  CoopNetClient,
-  discoverLanServer,
-  getServerUrlOverride,
-  normalizeRoomCode,
-  setServerUrlOverride,
-} from './game/net';
+import { CoopNetClient, normalizeRoomCode } from './game/net';
 import { CoopVoiceChat, type VoiceLinkStatus } from './game/voice';
 import titleShopBg from './assets/images/title_shop_bg_1798373612033.jpg';
 
@@ -92,9 +86,7 @@ export default function App() {
   // Co-op lobby & voice state
   const [titleTab, setTitleTab] = useState<'solo' | 'coop'>('solo');
   const [playerName, setPlayerName] = useState('مول الحانوت');
-  const [joinCode, setJoinCode] = useState('');
   const [coopError, setCoopError] = useState('');
-  const [coopLoading, setCoopLoading] = useState<'idle' | 'creating' | 'joining'>('idle');
   const [coopMode, setCoopMode] = useState<'online' | 'offline'>('online');
   const [offlineRole, setOfflineRole] = useState<'idle' | 'host' | 'guest'>('idle');
   const [offlineOfferCode, setOfflineOfferCode] = useState('');
@@ -103,12 +95,6 @@ export default function App() {
   const [offlineBusy, setOfflineBusy] = useState(false);
   const [offlineCopied, setOfflineCopied] = useState(false);
   const [offlineInfo, setOfflineInfo] = useState('');
-  const [showDirectP2P, setShowDirectP2P] = useState(false);
-  const [showOfflineAdvanced, setShowOfflineAdvanced] = useState(false);
-  const [showLanSettings, setShowLanSettings] = useState(false);
-  const [roomLinkMode, setRoomLinkMode] = useState<'online' | 'lan' | 'p2p'>('online');
-  const [lanServerUrl, setLanServerUrl] = useState(() => getServerUrlOverride());
-  const [lanSaved, setLanSaved] = useState(false);
   const [coopRoom, setCoopRoom] = useState<CoopRoomState | null>(null);
   const [myId, setMyId] = useState<string | null>(null);
   const [micMuted, setMicMuted] = useState(true);
@@ -148,12 +134,15 @@ export default function App() {
       const coarse =
         touch ||
         (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
-      setIsPortraitPhone(Boolean(coarse && h > w && w <= 920));
+      setIsPortraitPhone(Boolean(coarse && h > w && w <= 1024));
+      engineRef.current?.onResize();
     };
 
     const syncFullscreen = () => {
       const doc = document as Document & { webkitFullscreenElement?: Element | null };
       setIsFullscreen(Boolean(document.fullscreenElement || doc.webkitFullscreenElement));
+      window.setTimeout(() => engineRef.current?.onResize(), 120);
+      window.setTimeout(() => engineRef.current?.onResize(), 320);
     };
 
     checkOrientation();
@@ -168,7 +157,6 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const fromUrl = normalizeRoomCode(params.get('room') || '');
       if (fromUrl.length >= 4) {
-        setJoinCode(fromUrl);
         setTitleTab('coop');
       }
     } catch {
@@ -185,12 +173,17 @@ export default function App() {
 
   const requestLandscapeFullscreen = useCallback(async () => {
     try {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
       const el = document.documentElement as HTMLElement & {
         webkitRequestFullscreen?: () => Promise<void> | void;
       };
-      if (!document.fullscreenElement) {
+      if (!document.fullscreenElement && !doc.webkitFullscreenElement) {
         if (typeof el.requestFullscreen === 'function') {
-          await el.requestFullscreen();
+          try {
+            await el.requestFullscreen({ navigationUI: 'hide' });
+          } catch {
+            await el.requestFullscreen();
+          }
         } else if (typeof el.webkitRequestFullscreen === 'function') {
           await el.webkitRequestFullscreen();
         }
@@ -208,9 +201,8 @@ export default function App() {
     } catch {
       // Orientation lock requires fullscreen/supported mobile browser
     }
-    window.setTimeout(() => {
-      engineRef.current?.onResize();
-    }, 120);
+    window.setTimeout(() => engineRef.current?.onResize(), 120);
+    window.setTimeout(() => engineRef.current?.onResize(), 350);
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
@@ -314,7 +306,6 @@ export default function App() {
         setMyId(joinedId);
         setCoopRoom(room);
         setCoopError('');
-        setCoopLoading('idle');
         setOfflineRole('idle');
         setOfflineOfferCode('');
         setOfflineAnswerCode('');
@@ -428,7 +419,6 @@ export default function App() {
         pushToast(byName ? `تقطعت المكالمة (${byName}).` : 'تقطعت المكالمة.', 'info');
       },
       onError: (message, errorCode) => {
-        setCoopLoading('idle');
         setOfflineBusy(false);
         setCoopError(message);
         if (errorCode === 'ROOM_NOT_FOUND') {
@@ -614,36 +604,6 @@ export default function App() {
     }
   };
 
-  const handleCreateRoom = () => {
-    if (coopLoading !== 'idle') return;
-    if (!netRef.current) {
-      setCoopError('الاتصال مازال كيتجهز، عاود جرب بعد ثانية.');
-      return;
-    }
-    setCoopError('');
-    setRoomLinkMode(lanServerUrl ? 'lan' : 'online');
-    setCoopLoading('creating');
-    netRef.current.createRoom(playerName);
-  };
-
-  const handleJoinSubmit = () => {
-    if (coopLoading !== 'idle') return;
-    const clean = normalizeRoomCode(joinCode);
-    if (clean.length < 4) {
-      setCoopError('كتب كود البيت مكون من 4 حروف/أرقام!');
-      return;
-    }
-    if (!netRef.current) {
-      setCoopError('الاتصال مازال كيتجهز، عاود جرب بعد ثانية.');
-      return;
-    }
-    setCoopError('');
-    setRoomLinkMode(lanServerUrl ? 'lan' : 'online');
-    setJoinCode(clean);
-    setCoopLoading('joining');
-    netRef.current.joinRoom(clean, playerName);
-  };
-
   const resetOfflineUi = () => {
     netRef.current?.cancelOfflineSetup();
     setOfflineRole('idle');
@@ -659,15 +619,26 @@ export default function App() {
   const handleStartOfflineHost = async () => {
     if (offlineBusy || !netRef.current) return;
     setCoopError('');
+    setOfflineInfo('');
     setOfflineBusy(true);
     try {
-      const code = await netRef.current.startOfflineHost(playerName);
-      setOfflineOfferCode(code);
-      setOfflineAnswerCode('');
-      setOfflineInputCode('');
-      setOfflineRole('host');
+      if (coopMode === 'offline' || navigator.onLine === false) {
+        if (coopMode !== 'offline') setCoopMode('offline');
+        const code = await netRef.current.startOfflineHost(playerName);
+        setOfflineOfferCode(code);
+        setOfflineAnswerCode('');
+        setOfflineInputCode('');
+        setOfflineRole('host');
+        setOfflineInfo(
+          navigator.onLine === false
+            ? 'ما كاينش نت — صيفط هاد الكود المباشر لصاحبك.'
+            : 'صيفط هاد الكود المباشر لصاحبك (Wi-Fi / Hotspot).'
+        );
+        return;
+      }
+      await netRef.current.createSixDigitRoom(playerName);
     } catch (err) {
-      setCoopError(err instanceof Error ? err.message : 'ما قدرناش نصاوبو كود الأوفلاين.');
+      setCoopError(err instanceof Error ? err.message : 'ما قدرناش نصاوبو البيت. عاود جرب.');
     } finally {
       setOfflineBusy(false);
     }
@@ -694,18 +665,36 @@ export default function App() {
     if (offlineBusy || !netRef.current) return;
     const raw = offlineInputCode.trim();
     if (!raw) {
-      setCoopError('لصق كود الدعوة (O2:...) ديال صاحبك!');
+      setCoopError(
+        coopMode === 'offline'
+          ? 'لصق كود البيت (O2:...) ديال صاحبك!'
+          : 'كتب كود البيت مكون من 6 أرقام (مثال: 482917)!'
+      );
       return;
     }
     setCoopError('');
+    setOfflineInfo('');
     setOfflineBusy(true);
     try {
-      const ans = await netRef.current.joinOfflineOffer(raw, playerName);
-      setOfflineAnswerCode(ans);
-      setOfflineRole('guest');
-      setOfflineInfo('صيفط كود الرد لصاحبك باش يدخلك.');
+      if (coopMode === 'offline' || /(O2|OFF[01]):/i.test(raw)) {
+        if (!/(O2|OFF[01]):/i.test(raw)) {
+          throw new Error('لصق كود البيت (O2:...) ديال صاحبك!');
+        }
+        const ans = await netRef.current.joinOfflineOffer(raw, playerName);
+        setOfflineAnswerCode(ans);
+        setOfflineRole('guest');
+        setOfflineInfo('صيفط كود الرد لصاحبك باش يدخلك دابا.');
+        return;
+      }
+      const cleanCode = normalizeRoomCode(raw);
+      if (!/^[1-9][0-9]{5}$/.test(cleanCode)) {
+        throw new Error('كتب كود البيت مكون من 6 أرقام (مثال: 482917)!');
+      }
+      setOfflineInfo('⏳ جاري الدخول للبيت...');
+      await netRef.current.joinSixDigitRoom(cleanCode, playerName);
     } catch (err) {
-      setCoopError(err instanceof Error ? err.message : 'كود الدعوة غير صحيح.');
+      setOfflineInfo('');
+      setCoopError(err instanceof Error ? err.message : 'ما قدرناش ندخلو للبيت. تأكد من الكود.');
     } finally {
       setOfflineBusy(false);
     }
@@ -732,110 +721,6 @@ export default function App() {
       }
     }
     await handleCopyOfflineCode(text);
-  };
-
-  const handleSaveLanUrl = () => {
-    const clean = setServerUrlOverride(lanServerUrl);
-    setLanServerUrl(clean);
-    setLanSaved(true);
-    setCoopError('');
-    window.setTimeout(() => setLanSaved(false), 2000);
-  };
-
-  const handleOfflineLanCreate = async () => {
-    if (coopLoading !== 'idle' || offlineBusy || !netRef.current) return;
-    setCoopError('');
-    setOfflineInfo('');
-    setCoopLoading('creating');
-    const found = await discoverLanServer(lanServerUrl);
-    if (found) {
-      setServerUrlOverride(found);
-      setLanServerUrl(found);
-      setRoomLinkMode('lan');
-      netRef.current.createRoom(playerName);
-      return;
-    }
-    // No separate PC/EXE LAN server detected — if network is available, seamlessly
-    // create a real 6-digit room on the app's own server so the player gets a pro lobby immediately.
-    if (navigator.onLine !== false) {
-      setRoomLinkMode('online');
-      netRef.current.createRoom(playerName);
-      return;
-    }
-    // Completely offline with no PC/EXE server — gracefully prepare the compact P2P code.
-    setCoopLoading('idle');
-    setShowOfflineAdvanced(true);
-    setShowDirectP2P(true);
-    setOfflineBusy(true);
-    try {
-      const code = await netRef.current.startOfflineHost(playerName);
-      setRoomLinkMode('p2p');
-      setOfflineOfferCode(code);
-      setOfflineAnswerCode('');
-      setOfflineInputCode('');
-      setOfflineRole('host');
-      setOfflineInfo('بلا نت وبلا سيرفر PC/EXE — استعمل هاد الكود المباشر:');
-    } catch (err) {
-      setShowLanSettings(true);
-      setCoopError(
-        err instanceof Error
-          ? err.message
-          : 'ما لقيناش اتصال! شغل الويفي/Hotspot أو كتب IP:3000 لتحت.',
-      );
-    } finally {
-      setOfflineBusy(false);
-    }
-  };
-
-  const handleOfflineLanJoin = async () => {
-    if (coopLoading !== 'idle' || offlineBusy || !netRef.current) return;
-    const rawInput = joinCode.trim();
-    if (/(O2|OFF[01]):/i.test(rawInput)) {
-      setCoopError('');
-      setOfflineInfo('');
-      setShowOfflineAdvanced(true);
-      setShowDirectP2P(true);
-      setOfflineInputCode(rawInput);
-      setOfflineBusy(true);
-      try {
-        const ans = await netRef.current.joinOfflineOffer(rawInput, playerName);
-        setRoomLinkMode('p2p');
-        setOfflineAnswerCode(ans);
-        setOfflineRole('guest');
-        setOfflineInfo('تم توليد كود الرد! صيفطو لصاحبك باش يدخلك.');
-      } catch (err) {
-        setCoopError(err instanceof Error ? err.message : 'كود الدعوة غير صحيح.');
-      } finally {
-        setOfflineBusy(false);
-      }
-      return;
-    }
-    const clean = normalizeRoomCode(rawInput);
-    if (clean.length < 6) {
-      setCoopError('كتب كود مكون من 6 أرقام (مثال: 482917)!');
-      return;
-    }
-    setCoopError('');
-    setOfflineInfo('');
-    setJoinCode(clean);
-    setCoopLoading('joining');
-    const found = await discoverLanServer(lanServerUrl);
-    if (found) {
-      setServerUrlOverride(found);
-      setLanServerUrl(found);
-      setRoomLinkMode('lan');
-      netRef.current.joinRoom(clean, playerName);
-      return;
-    }
-    if (navigator.onLine !== false) {
-      setRoomLinkMode('online');
-      netRef.current.joinRoom(clean, playerName);
-      return;
-    }
-    setCoopLoading('idle');
-    setShowOfflineAdvanced(true);
-    setShowLanSettings(true);
-    setOfflineInfo('ما كاينش نت وما لقيناش سيرفر محلي (PC/EXE). كتب IP:3000 لتحت.');
   };
 
   const handleCopyPhone = async (text: string, label: string) => {
@@ -902,7 +787,6 @@ export default function App() {
     setCoopRoom(null);
     setMyId(null);
     setCoopError('');
-    setCoopLoading('idle');
     setOfflineRole('idle');
     setOfflineOfferCode('');
     setOfflineAnswerCode('');
@@ -1058,29 +942,6 @@ export default function App() {
 
             {titleTab === 'coop' && !coopRoom && (
               <div className="coop-form">
-                <div className="coop-mode-switch" role="tablist">
-                  <button
-                    type="button"
-                    className={`coop-mode-btn${coopMode === 'online' ? ' active' : ''}`}
-                    onClick={() => {
-                      resetOfflineUi();
-                      setCoopMode('online');
-                    }}
-                  >
-                    🌐 أونلاين (بالنت)
-                  </button>
-                  <button
-                    type="button"
-                    className={`coop-mode-btn${coopMode === 'offline' ? ' active' : ''}`}
-                    onClick={() => {
-                      setCoopError('');
-                      setCoopMode('offline');
-                    }}
-                  >
-                    📶 أوفلاين (بلا نت / هوتسبوت)
-                  </button>
-                </div>
-
                 <div>
                   <label className="coop-label">سميتك فالحانوت</label>
                   <input
@@ -1092,322 +953,200 @@ export default function App() {
                   />
                 </div>
 
-                {coopMode === 'online' && (
-                  <>
-                    {lanServerUrl && (
-                      <div className="lan-active-badge">
-                        <span>🖥️ السيرفر المحلي: {lanServerUrl}</span>
-                        <button
-                          type="button"
-                          className="btn-link"
-                          onClick={() => {
-                            setServerUrlOverride('');
-                            setLanServerUrl('');
-                          }}
-                        >
-                          رجع للأونلاين
-                        </button>
-                      </div>
+                <div className="coop-mode-switch" role="tablist" aria-label="نوع اللعب الجماعي">
+                  <button
+                    type="button"
+                    role="tab"
+                    id="btn-coop-mode-online"
+                    aria-selected={coopMode === 'online'}
+                    className={`coop-mode-btn${coopMode === 'online' ? ' active' : ''}`}
+                    onClick={() => {
+                      if (coopMode !== 'online') {
+                        resetOfflineUi();
+                        setCoopMode('online');
+                      }
+                    }}
+                  >
+                    🌐 أونلاين (6 أرقام)
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="btn-coop-mode-offline"
+                    aria-selected={coopMode === 'offline'}
+                    className={`coop-mode-btn${coopMode === 'offline' ? ' active' : ''}`}
+                    onClick={() => {
+                      if (coopMode !== 'offline') {
+                        resetOfflineUi();
+                        setCoopMode('offline');
+                      }
+                    }}
+                  >
+                    📶 أوفلاين (بلا نت)
+                  </button>
+                </div>
+
+                <div className="offline-panel">
+                  <div className="offline-hint">
+                    {coopMode === 'online' ? (
+                      <>
+                        تليفون مع تليفون • PC مع تليفون • PC مع PC — <strong>كود 6 أرقام فقط بلا كود رد</strong>
+                      </>
+                    ) : (
+                      <>
+                        بلا نت عبر Wi-Fi / Hotspot — <strong>ربط مباشر P2P بين الجهازين</strong>
+                      </>
                     )}
-                    <button
-                      type="button"
-                      id="btn-create-room"
-                      className="btn-primary"
-                      disabled={coopLoading !== 'idle'}
-                      onClick={handleCreateRoom}
-                    >
-                      {coopLoading === 'creating'
-                        ? '⏳ جاري إنشاء البيت...'
-                        : 'صاوب بيت جديد (جيب صاحبك)'}
-                    </button>
-                    <div>
-                      <label className="coop-label">ولا دخل بالرمز ديال صاحبك</label>
-                      <div className="coop-join-row">
-                        <input
-                          className="coop-input coop-code-input"
-                          dir="ltr"
-                          inputMode="numeric"
-                          autoCapitalize="characters"
-                          autoCorrect="off"
-                          autoComplete="off"
-                          spellCheck={false}
-                          enterKeyHint="go"
-                          value={joinCode}
-                          maxLength={6}
-                          onChange={(e) => setJoinCode(normalizeRoomCode(e.target.value))}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') handleJoinSubmit();
-                          }}
-                          placeholder="482917"
-                        />
-                        <button
-                          type="button"
-                          id="btn-join-room"
-                          className="btn-secondary"
-                          disabled={coopLoading !== 'idle'}
-                          onClick={handleJoinSubmit}
-                        >
-                          {coopLoading === 'joining' ? '⏳...' : 'دخل'}
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                )}
+                  </div>
 
-                {coopMode === 'offline' && (
-                  <div className="offline-panel">
-                    <div className="offline-hint">
-                      كود من <strong>6 أرقام</strong> — عطيه لصاحبك ويدخل معاك فأي وقت
-                    </div>
+                  <div className="offline-step-box">
+                      {offlineRole === 'idle' && (
+                        <>
+                          <button
+                            type="button"
+                            id="btn-offline-host"
+                            className="btn-primary"
+                            disabled={offlineBusy}
+                            onClick={() => void handleStartOfflineHost()}
+                          >
+                            {offlineBusy
+                              ? '⏳ جاري إنشاء البيت...'
+                              : coopMode === 'online'
+                                ? 'صاوب بيت (كود 6 أرقام)'
+                                : 'صاوب بيت أوفلاين'}
+                          </button>
 
-                    <button
-                      type="button"
-                      id="btn-lan-create"
-                      className="btn-primary"
-                      disabled={coopLoading !== 'idle' || offlineBusy}
-                      onClick={() => void handleOfflineLanCreate()}
-                    >
-                      {coopLoading === 'creating' || offlineBusy
-                        ? '⏳ جاري إنشاء البيت...'
-                        : '📡 صاوب بيت أوفلاين'}
-                    </button>
+                          <div className="offline-divider">
+                            {coopMode === 'online'
+                              ? 'أو دخل بكود صاحبك (6 أرقام)'
+                              : 'أو لصق كود صاحبك (O2:...)'}
+                          </div>
 
-                    <div>
-                      <label className="coop-label">دخل كود صاحبك (6 أرقام)</label>
-                      <div className="coop-join-row">
-                        <input
-                          className="coop-input coop-code-input"
-                          dir="ltr"
-                          inputMode="numeric"
-                          autoCapitalize="characters"
-                          autoCorrect="off"
-                          autoComplete="off"
-                          spellCheck={false}
-                          enterKeyHint="go"
-                          value={joinCode}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            if (/(O2|OFF[01]):/i.test(val)) {
-                              setJoinCode(val);
-                            } else {
-                              setJoinCode(normalizeRoomCode(val));
-                            }
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter') void handleOfflineLanJoin();
-                          }}
-                          placeholder="482917"
-                        />
-                        <button
-                          type="button"
-                          id="btn-lan-join"
-                          className="btn-secondary"
-                          disabled={coopLoading !== 'idle' || offlineBusy}
-                          onClick={() => void handleOfflineLanJoin()}
-                        >
-                          {coopLoading === 'joining' || offlineBusy ? '⏳...' : 'دخل'}
-                        </button>
-                      </div>
+                          <div className="coop-join-row">
+                            <input
+                              className={`coop-input ${coopMode === 'online' ? 'coop-code-input' : 'offline-code-input'}`}
+                              dir="ltr"
+                              inputMode={coopMode === 'online' ? 'numeric' : 'text'}
+                              autoComplete="off"
+                              spellCheck={false}
+                              enterKeyHint="go"
+                              value={offlineInputCode}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (coopMode === 'offline' || /(O2|OFF[01]):/i.test(val)) {
+                                  setOfflineInputCode(val);
+                                } else {
+                                  setOfflineInputCode(normalizeRoomCode(val));
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void handleCreateOfflineAnswer();
+                              }}
+                              placeholder={coopMode === 'online' ? '482917' : 'O2:...'}
+                            />
+                            <button
+                              type="button"
+                              id="btn-offline-join"
+                              className="btn-secondary"
+                              disabled={offlineBusy}
+                              onClick={() => void handleCreateOfflineAnswer()}
+                            >
+                              {offlineBusy ? '⏳...' : 'دخل'}
+                            </button>
+                          </div>
+                        </>
+                      )}
+
+                      {offlineRole === 'host' && (
+                        <>
+                          <div className="coop-label">1) صيفط هاد الكود لصاحبك:</div>
+                          <input
+                            className="coop-input offline-code-input"
+                            dir="ltr"
+                            readOnly
+                            value={offlineOfferCode}
+                          />
+                          <div className="offline-btn-row">
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => void handleCopyOfflineCode(offlineOfferCode)}
+                            >
+                              {offlineCopied ? '✓ تنسخ' : '📋 نسخ الكود'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => void handleShareOfflineCode(offlineOfferCode)}
+                            >
+                              🔗 مشاركة
+                            </button>
+                          </div>
+                          <div className="coop-label" style={{ marginTop: 6 }}>
+                            2) لصق كود الرد ديال صاحبك (A2:):
+                          </div>
+                          <div className="coop-join-row">
+                            <input
+                              className="coop-input offline-code-input"
+                              dir="ltr"
+                              value={offlineInputCode}
+                              onChange={(e) => setOfflineInputCode(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') void handleAcceptOfflineAnswer();
+                              }}
+                              placeholder="A2:..."
+                            />
+                            <button
+                              type="button"
+                              id="btn-offline-connect"
+                              className="btn-primary"
+                              disabled={offlineBusy}
+                              onClick={() => void handleAcceptOfflineAnswer()}
+                            >
+                              {offlineBusy ? '⏳...' : 'ربط'}
+                            </button>
+                          </div>
+                          <button type="button" className="btn-link" onClick={resetOfflineUi}>
+                            رجوع
+                          </button>
+                        </>
+                      )}
+
+                      {offlineRole === 'guest' && (
+                        <>
+                          <div className="coop-label">صيفط كود الرد لصاحبك:</div>
+                          <input
+                            className="coop-input offline-code-input"
+                            dir="ltr"
+                            readOnly
+                            value={offlineAnswerCode}
+                          />
+                          <div className="offline-btn-row">
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => void handleCopyOfflineCode(offlineAnswerCode)}
+                            >
+                              {offlineCopied ? '✓ تنسخ' : '📋 نسخ كود الرد'}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => void handleShareOfflineCode(offlineAnswerCode)}
+                            >
+                              🔗 مشاركة
+                            </button>
+                          </div>
+                          <div className="offline-waiting">⏳ كنتسناو صاحبك يقبل الاتصال...</div>
+                          <button type="button" className="btn-link" onClick={resetOfflineUi}>
+                            إلغاء
+                          </button>
+                        </>
+                      )}
                     </div>
 
                     {offlineInfo && <div className="offline-info">{offlineInfo}</div>}
-
-                    <div className="lan-toggle-wrap">
-                      <button
-                        type="button"
-                        className="btn-link"
-                        onClick={() => setShowOfflineAdvanced((v) => !v)}
-                      >
-                        {showOfflineAdvanced
-                          ? 'إخفاء الإعدادات المتقدمة'
-                          : '⚙️ إعدادات متقدمة (IP / ربط مباشر)'}
-                      </button>
-                    </div>
-
-                    {showOfflineAdvanced && (
-                      <div className="offline-advanced-box">
-                        <div className="lan-toggle-wrap">
-                          <button
-                            type="button"
-                            className="btn-link"
-                            onClick={() => setShowLanSettings((v) => !v)}
-                          >
-                            {showLanSettings
-                              ? 'إخفاء IP السيرفر المحلي'
-                              : '🖥️ كتب IP السيرفر المحلي (PC/EXE)'}
-                          </button>
-                          {showLanSettings && (
-                            <div className="lan-box">
-                              <input
-                                className="coop-input"
-                                dir="ltr"
-                                value={lanServerUrl}
-                                onChange={(e) => setLanServerUrl(e.target.value)}
-                                placeholder="http://192.168.43.1:3000"
-                              />
-                              <div className="offline-btn-row">
-                                <button
-                                  type="button"
-                                  className="btn-secondary"
-                                  onClick={handleSaveLanUrl}
-                                >
-                                  {lanSaved ? '✓ تحفظ' : 'حفظ IP'}
-                                </button>
-                                {lanServerUrl && (
-                                  <button
-                                    type="button"
-                                    className="btn-link"
-                                    onClick={() => {
-                                      setServerUrlOverride('');
-                                      setLanServerUrl('');
-                                    }}
-                                  >
-                                    مسح
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          )}
-                        </div>
-
-                        <div className="lan-toggle-wrap">
-                          <button
-                            type="button"
-                            className="btn-link"
-                            onClick={() => {
-                              if (showDirectP2P) resetOfflineUi();
-                              setShowDirectP2P((v) => !v);
-                            }}
-                          >
-                            {showDirectP2P
-                              ? 'إخفاء الربط المباشر (P2P)'
-                              : '📲 ربط مباشر بلا سيرفر وبلا نت (O2/A2)'}
-                          </button>
-                        </div>
-
-                        {showDirectP2P && (
-                          <div className="offline-step-box">
-                            {offlineRole === 'idle' && (
-                              <>
-                                <button
-                                  type="button"
-                                  id="btn-offline-host"
-                                  className="btn-primary"
-                                  disabled={offlineBusy}
-                                  onClick={() => void handleStartOfflineHost()}
-                                >
-                                  {offlineBusy ? '⏳ جاري التجهيز...' : '📡 صاوب كود مباشر (O2)'}
-                                </button>
-                                <div className="coop-join-row">
-                                  <input
-                                    className="coop-input offline-code-input"
-                                    dir="ltr"
-                                    value={offlineInputCode}
-                                    onChange={(e) => setOfflineInputCode(e.target.value)}
-                                    placeholder="لصق كود O2:..."
-                                  />
-                                  <button
-                                    type="button"
-                                    id="btn-offline-join"
-                                    className="btn-secondary"
-                                    disabled={offlineBusy}
-                                    onClick={() => void handleCreateOfflineAnswer()}
-                                  >
-                                    {offlineBusy ? '⏳...' : 'ولّد'}
-                                  </button>
-                                </div>
-                              </>
-                            )}
-
-                            {offlineRole === 'host' && (
-                              <>
-                                <div className="coop-label">1) صيفط هاد الكود لصاحبك:</div>
-                                <input
-                                  className="coop-input offline-code-input"
-                                  dir="ltr"
-                                  readOnly
-                                  value={offlineOfferCode}
-                                />
-                                <div className="offline-btn-row">
-                                  <button
-                                    type="button"
-                                    className="btn-secondary"
-                                    onClick={() => void handleCopyOfflineCode(offlineOfferCode)}
-                                  >
-                                    {offlineCopied ? '✓ تنسخ' : 'نسخ الكود'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn-secondary"
-                                    onClick={() => void handleShareOfflineCode(offlineOfferCode)}
-                                  >
-                                    🔗 مشاركة
-                                  </button>
-                                </div>
-                                <div className="coop-label" style={{ marginTop: 6 }}>
-                                  2) لصق كود الرد ديال صاحبك (A2:):
-                                </div>
-                                <div className="coop-join-row">
-                                  <input
-                                    className="coop-input offline-code-input"
-                                    dir="ltr"
-                                    value={offlineInputCode}
-                                    onChange={(e) => setOfflineInputCode(e.target.value)}
-                                    placeholder="A2:..."
-                                  />
-                                  <button
-                                    type="button"
-                                    id="btn-offline-connect"
-                                    className="btn-primary"
-                                    disabled={offlineBusy}
-                                    onClick={() => void handleAcceptOfflineAnswer()}
-                                  >
-                                    {offlineBusy ? '⏳...' : 'ربط'}
-                                  </button>
-                                </div>
-                                <button type="button" className="btn-link" onClick={resetOfflineUi}>
-                                  رجوع
-                                </button>
-                              </>
-                            )}
-
-                            {offlineRole === 'guest' && (
-                              <>
-                                <div className="coop-label">صيفط كود الرد لصاحبك:</div>
-                                <input
-                                  className="coop-input offline-code-input"
-                                  dir="ltr"
-                                  readOnly
-                                  value={offlineAnswerCode}
-                                />
-                                <div className="offline-btn-row">
-                                  <button
-                                    type="button"
-                                    className="btn-secondary"
-                                    onClick={() => void handleCopyOfflineCode(offlineAnswerCode)}
-                                  >
-                                    {offlineCopied ? '✓ تنسخ' : 'نسخ كود الرد'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="btn-secondary"
-                                    onClick={() => void handleShareOfflineCode(offlineAnswerCode)}
-                                  >
-                                    🔗 مشاركة
-                                  </button>
-                                </div>
-                                <div className="offline-waiting">⏳ كنتسناو صاحبك يقبل الاتصال...</div>
-                                <button type="button" className="btn-link" onClick={resetOfflineUi}>
-                                  إلغاء
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
+                </div>
 
                 {coopError && <div className="coop-error">{coopError}</div>}
               </div>
@@ -1420,15 +1159,11 @@ export default function App() {
                     <div className="room-code-header-row">
                       <span className="coop-label">
                         {coopRoom.code === 'LOCAL'
-                          ? 'ربط مباشر بين التيليفونين'
+                          ? 'ربط مباشر بين الجهازين'
                           : 'كود البيت — عطيه لصاحبك'}
                       </span>
-                      <span className={`room-net-badge ${coopRoom.code === 'LOCAL' ? 'p2p' : roomLinkMode}`}>
-                        {coopRoom.code === 'LOCAL'
-                          ? '📶 مباشر P2P'
-                          : roomLinkMode === 'lan'
-                            ? '📡 محلي LAN'
-                            : '🌐 سيرفر'}
+                      <span className="room-net-badge p2p">
+                        {coopRoom.code === 'LOCAL' ? '📶 مباشر P2P' : '🌐 سيرفر'}
                       </span>
                     </div>
                     {coopRoom.code === 'LOCAL' ? (
@@ -2432,17 +2167,17 @@ export default function App() {
       )}
 
       {/* Morning wake-up objective hint (non-blocking) */}
-      {mode === 'playing' && (hud.alarmRinging || (hud.shopClosed && hud.dayPhase === 'morning')) && (
-        <div className={`morning-step-banner ${hud.alarmRinging ? 'urgent' : ''}`}>
-          {hud.alarmRinging ? (
-            <span>⏰ المكانة كترن! طفيها جنب الناموسية [E]</span>
-          ) : hud.location === 'home' ? (
-            <span>🚪 حل باب الدار وخرج للحانوت</span>
-          ) : (
-            <span>🔓 فتح الكاراج (الريدو) باش يجيو الكليان</span>
-          )}
-        </div>
-      )}
+      {mode === 'playing' &&
+        (hud.alarmRinging ||
+          (hud.shopClosed && hud.dayPhase === 'morning' && hud.location !== 'home')) && (
+          <div className={`morning-step-banner ${hud.alarmRinging ? 'urgent' : ''}`}>
+            {hud.alarmRinging ? (
+              <span>⏰ المكانة كترن! طفيها جنب الناموسية [E]</span>
+            ) : (
+              <span>🔓 فتح الكاراج (الريدو) باش يجيو الكليان</span>
+            )}
+          </div>
+        )}
 
       {/* Subtle in-bed sleeping overlay — shows the bedroom & bedside alarm clock without any blocking modal */}
       {mode === 'sleep' && (

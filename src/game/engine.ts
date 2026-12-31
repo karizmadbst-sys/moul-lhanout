@@ -45,6 +45,8 @@ import {
 } from './models';
 import { buildDeliveryVan, type DeliveryVanController } from './deliveryVan';
 import { buildNeighborhood, type NeighborhoodController } from './neighborhood';
+import { ShopParticleSystem } from './particles';
+import { disposePbrMaps } from './pbr';
 import { createBanknoteTexture, createCoinTexture, disposeCachedTextures } from './textures';
 
 interface CustomerEntity {
@@ -289,12 +291,15 @@ export class MoulLhanoutEngine {
   private activeHomeRoom: 1 | 2 = 1;
   private neighborhood: NeighborhoodController;
   private deliveryVan: DeliveryVanController;
+  private particles: ShopParticleSystem;
+  private readonly _particlePos = new THREE.Vector3();
   private streetVisible = true;
   private lastShutterH = -1;
   private hudEmitAccum = 0;
   private raycastAccum = 0;
   private dayCycleAccum = 0;
   private shadowFrameCount = 0;
+  private vanExhaustAccum = 0;
   private isTouchDevice = false;
   private isLowEndDevice = false;
   private autoQualityDropped = false;
@@ -317,7 +322,7 @@ export class MoulLhanoutEngine {
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color('#d8e6f2');
-    this.scene.fog = new THREE.Fog('#e6d9c5', 22, 56);
+    this.scene.fog = null;
 
     const w = Math.max(1, container.clientWidth);
     const h = Math.max(1, container.clientHeight);
@@ -330,9 +335,14 @@ export class MoulLhanoutEngine {
     const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
     this.isTouchDevice = isTouch;
 
-    // Create renderer optimized for mobile, weak PCs & desktop smoothness
+    const navInfo = navigator as Navigator & { deviceMemory?: number };
+    const likelyLowEnd =
+      (typeof navInfo.deviceMemory === 'number' && navInfo.deviceMemory <= 4) ||
+      (typeof navInfo.hardwareConcurrency === 'number' && navInfo.hardwareConcurrency <= 4);
+
+    // Create renderer tuned for true Full HD on modern phones/PCs & smooth FPS on weak devices
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !isTouch,
+      antialias: !likelyLowEnd,
       powerPreference: 'high-performance',
     });
     this.isSoftwareGl = detectSoftwareWebGL(this.renderer);
@@ -341,14 +351,14 @@ export class MoulLhanoutEngine {
     this.renderer.setSize(w, h);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = !this.isSoftwareGl && !this.isLowEndDevice;
-    this.renderer.shadowMap.type = THREE.BasicShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.shadowMap.autoUpdate = false;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = this.isLowEndDevice ? 1.15 : 1.1;
+    this.renderer.toneMappingExposure = this.isLowEndDevice ? 0.96 : 0.92;
     container.appendChild(this.renderer.domElement);
 
-    // Subtle procedural IBL only on stronger desktop GPUs (skips heavy cubemap lookups on weak GPUs/phones)
-    if (!this.isTouchDevice && !this.isLowEndDevice && !this.isSoftwareGl) {
+    // Subtle studio procedural IBL so PBR metals, glaze & marble reflect cleanly without washing out plaster/floors
+    if (!this.isSoftwareGl) {
       try {
         this.pmremGenerator = new THREE.PMREMGenerator(this.renderer);
         const envScene = new RoomEnvironment();
@@ -356,7 +366,8 @@ export class MoulLhanoutEngine {
         envScene.dispose();
         this.scene.environment = this.envRT.texture;
         if ('environmentIntensity' in this.scene) {
-          (this.scene as THREE.Scene & { environmentIntensity: number }).environmentIntensity = 0.25;
+          (this.scene as THREE.Scene & { environmentIntensity: number }).environmentIntensity =
+            this.isTouchDevice || this.isLowEndDevice ? 0.14 : 0.18;
         }
       } catch {
         // Fallback cleanly to direct lighting only
@@ -364,30 +375,34 @@ export class MoulLhanoutEngine {
     }
 
     const useLightMode = this.isLowEndDevice || this.isTouchDevice;
-    this.hemiLight = new THREE.HemisphereLight('#fff6e5', '#7f6246', useLightMode ? 1.32 : 1.12);
+    this.hemiLight = new THREE.HemisphereLight('#fff4e0', '#6d5239', useLightMode ? 0.68 : 0.58);
     this.scene.add(this.hemiLight);
 
-    this.sunLight = new THREE.DirectionalLight('#ffdfb0', 1.75);
-    this.sunLight.position.set(3.5, 6.2, -10);
+    this.sunLight = new THREE.DirectionalLight('#ffdfb0', 1.3);
+    this.sunLight.position.set(4.5, 9.2, -9.8);
+    this.sunLight.target.position.set(0, 0, -4.2);
+    this.scene.add(this.sunLight.target);
     this.sunLight.castShadow = !this.isSoftwareGl && !this.isLowEndDevice;
-    const shadowSize = this.isTouchDevice ? 512 : 1024;
+    const shadowSize = this.isLowEndDevice ? 512 : this.isTouchDevice ? 1024 : 2048;
     this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
     this.sunLight.shadow.camera.near = 1;
-    this.sunLight.shadow.camera.far = 24;
-    const d = 6.5;
+    this.sunLight.shadow.camera.far = 36;
+    const d = 12.8;
     this.sunLight.shadow.camera.left = -d;
     this.sunLight.shadow.camera.right = d;
     this.sunLight.shadow.camera.top = d;
     this.sunLight.shadow.camera.bottom = -d;
-    this.sunLight.shadow.bias = -0.0012;
+    this.sunLight.shadow.bias = -0.0005;
+    this.sunLight.shadow.normalBias = 0.025;
+    this.sunLight.shadow.radius = 3.2;
     this.scene.add(this.sunLight);
 
-    this.shopLamp = new THREE.PointLight('#ffd28c', useLightMode ? 3.4 : 3.0, 22);
+    this.shopLamp = new THREE.PointLight('#ffd28c', useLightMode ? 1.5 : 1.35, 18);
     this.shopLamp.position.set(-0.1, 2.75, 2.2);
     this.shopLamp.castShadow = false;
     this.scene.add(this.shopLamp);
 
-    this.produceLamp = new THREE.PointLight('#ffe4b5', 2.2, 12.5);
+    this.produceLamp = new THREE.PointLight('#ffe4b5', 1.05, 11);
     this.produceLamp.position.set(0, 2.55, 7.85);
     this.produceLamp.castShadow = false;
     this.produceLamp.visible = !useLightMode;
@@ -403,6 +418,7 @@ export class MoulLhanoutEngine {
     }
     this.neighborhood = buildNeighborhood(this.scene);
     this.deliveryVan = buildDeliveryVan(this.scene);
+    this.particles = new ShopParticleSystem(this.scene, { lowEnd: this.isLowEndDevice });
 
     this.bindEvents();
     this.updateCameraTransform(false);
@@ -751,23 +767,20 @@ export class MoulLhanoutEngine {
     }
   }
 
-  private computeFullHdPixelRatio(cssW: number, cssH: number): number {
+  private computeFullHdPixelRatio(_cssW: number, _cssH: number): number {
     if (this.isSoftwareGl || this.autoQualityDropped) return 1;
     const nativeDpr = Math.max(1, window.devicePixelRatio || 1);
-    const cap = this.isLowEndDevice ? 1.25 : this.isTouchDevice ? 1.5 : 2.0;
-    const maxDpr = Math.min(nativeDpr, cap);
-    const targetPixels = this.isLowEndDevice ? 1280 * 720 : 1920 * 1080;
-    const area = Math.max(1, cssW * cssH);
-    const fhdDpr = Math.sqrt(targetPixels / area);
-    return Math.round(Math.max(1, Math.min(maxDpr, fhdDpr)) * 100) / 100;
+    const cap = this.isLowEndDevice ? 1.5 : 2.0;
+    return Math.round(Math.min(nativeDpr, cap) * 100) / 100;
   }
 
   onResize(): void {
     const w = Math.max(1, this.container.clientWidth);
     const h = Math.max(1, this.container.clientHeight);
+    const dpr = this.computeFullHdPixelRatio(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.renderer.setPixelRatio(this.computeFullHdPixelRatio(w, h));
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h);
   }
 
@@ -1204,17 +1217,52 @@ export class MoulLhanoutEngine {
     }
   }
 
+  private emitShopParticleAt(
+    kind: 'cash' | 'handover' | 'restock' | 'shutter' | 'wrong' | 'morning',
+  ): void {
+    if (kind === 'cash') {
+      this.shop.paymentBillGroup.getWorldPosition(this._particlePos);
+      this.particles.emitCashBurst(this._particlePos.x, this._particlePos.y + 0.06, this._particlePos.z);
+    } else if (kind === 'handover') {
+      this.shop.deliveredAnchor.getWorldPosition(this._particlePos);
+      this.particles.emitHandoverSparkle(this._particlePos.x, this._particlePos.y + 0.08, this._particlePos.z);
+    } else if (kind === 'restock') {
+      this.deliveryVan.crateStack.getWorldPosition(this._particlePos);
+      this.particles.emitRestockDust(this._particlePos.x, this._particlePos.y + 0.45, this._particlePos.z);
+    } else if (kind === 'shutter') {
+      this.shop.shutterLip.getWorldPosition(this._particlePos);
+      this.particles.emitShutterDust(this._particlePos.x, 0.08, this._particlePos.z);
+    } else if (kind === 'wrong') {
+      this.shop.paymentBillGroup.getWorldPosition(this._particlePos);
+      this.particles.emitWrongPuff(this._particlePos.x, this._particlePos.y + 0.14, this._particlePos.z);
+    } else if (kind === 'morning') {
+      const home = this.getActiveHome();
+      const target = this.location === 'home' && home ? home.bedSleepPos : this.playerPos;
+      this.particles.emitMorningGlow(target.x, target.y + 0.3, target.z);
+    }
+  }
+
   playRemoteSound(sound: string): void {
     if (sound === 'doorbell') shopAudio.playDoorBell();
-    else if (sound === 'handover') shopAudio.playHandoverOk();
-    else if (sound === 'bill') shopAudio.playBill();
+    else if (sound === 'handover') {
+      shopAudio.playHandoverOk();
+      if (this.location === 'shop') this.emitShopParticleAt('handover');
+    } else if (sound === 'bill') shopAudio.playBill();
     else if (sound === 'coin') shopAudio.playCoin();
-    else if (sound === 'register') shopAudio.playCashRegister();
-    else if (sound === 'wrong') shopAudio.playWrongItem();
-    else if (sound === 'angry') shopAudio.playAngryLeave();
-    else if (sound === 'shutter_close') shopAudio.playShutterClose();
-    else if (sound === 'shutter_open') shopAudio.playShutterOpen();
-    else if (sound === 'sleep') shopAudio.playSleepLullaby();
+    else if (sound === 'register') {
+      shopAudio.playCashRegister();
+      if (this.location === 'shop') this.emitShopParticleAt('cash');
+    } else if (sound === 'wrong') {
+      shopAudio.playWrongItem();
+      if (this.location === 'shop') this.emitShopParticleAt('wrong');
+    } else if (sound === 'angry') shopAudio.playAngryLeave();
+    else if (sound === 'shutter_close') {
+      shopAudio.playShutterClose();
+      if (this.location === 'shop') this.emitShopParticleAt('shutter');
+    } else if (sound === 'shutter_open') {
+      shopAudio.playShutterOpen();
+      if (this.location === 'shop') this.emitShopParticleAt('shutter');
+    } else if (sound === 'sleep') shopAudio.playSleepLullaby();
     else if (sound === 'alarm') {
       this.alarmRinging = true;
       this.lastSleepAlarmRinging = true;
@@ -1226,16 +1274,19 @@ export class MoulLhanoutEngine {
       shopAudio.playMorningChime();
       this.alarmRinging = false;
       this.lastSleepAlarmRinging = false;
+      this.emitShopParticleAt('morning');
       this.emitHUD();
     } else if (sound === 'morning') {
       this.clearSleepAlarm();
       shopAudio.playMorningChime();
+      this.emitShopParticleAt('morning');
     } else if (sound === 'phone_connect') {
       shopAudio.playPhoneConnect();
     } else if (sound === 'van_horn') {
       shopAudio.playVanHorn();
     } else if (sound === 'restock') {
       shopAudio.playRestockCrates();
+      if (this.location === 'shop') this.emitShopParticleAt('restock');
     }
   }
 
@@ -1590,6 +1641,12 @@ export class MoulLhanoutEngine {
       }
       this.syncShelfStockVisuals();
       shopAudio.playPickup();
+      this.camera.getWorldDirection(this._particlePos);
+      this.particles.emitPickupPop(
+        this.playerPos.x + this._particlePos.x * 0.9,
+        this.playerPos.y + this._particlePos.y * 0.9,
+        this.playerPos.z + this._particlePos.z * 0.9,
+      );
       this.refreshHandMesh();
       if (this.stock[productId] === 0) {
         this.cb.onToast?.(`⚠️ خديتي آخر ${prod.arabic}! عيط لمول السلعة [T] باش يعمر الرف.`, 'warn');
@@ -1647,6 +1704,7 @@ export class MoulLhanoutEngine {
       this.shopClosed = true;
       this.shutterTarget = 1;
       shopAudio.playShutterClose();
+      this.emitShopParticleAt('shutter');
       this.cb.onToast?.('سديتي الريدو! سير لباب الدار على ليسر باش تنعس.', 'good');
       this.emitHUD();
     } else {
@@ -1659,6 +1717,7 @@ export class MoulLhanoutEngine {
       this.shutterTarget = 0;
       this.nextSpawnTimer = 1.8;
       shopAudio.playShutterOpen();
+      this.emitShopParticleAt('shutter');
       this.cb.onToast?.('🔓 فتحتي الكاراج! دابا غادي يبداو يجيو الكليان.', 'good');
       this.emitHUD();
     }
@@ -2225,6 +2284,7 @@ export class MoulLhanoutEngine {
     this.syncShelfStockVisuals();
     this.delivery = { ...this.delivery, phase: 'leaving' };
     shopAudio.playRestockCrates();
+    this.emitShopParticleAt('restock');
     this.cb.onToast?.(`📦 فرغتي ${totalUnits} سلعة! الرفوف عمرات دابا بالربح إن شاء الله.`, 'good');
     this.emitHUD();
   }
@@ -2282,6 +2342,7 @@ export class MoulLhanoutEngine {
 
     if (deliveredCount > 0) {
       shopAudio.playHandoverOk();
+      this.emitShopParticleAt('handover');
       this.refreshHandMesh();
       active.patience = Math.min(active.maxPatience, active.patience + deliveredCount * 4.5);
 
@@ -2495,6 +2556,7 @@ export class MoulLhanoutEngine {
         return;
       }
       shopAudio.playCashRegister();
+      this.emitShopParticleAt('cash');
       this.cashEarned = Math.round((this.cashEarned + active.total) * 100) / 100;
       this.servedCount++;
       this.dayServed++;
@@ -2722,6 +2784,7 @@ export class MoulLhanoutEngine {
 
     if (Math.abs(given - due) < 0.01) {
       shopAudio.playCashRegister();
+      this.emitShopParticleAt('cash');
       this.cashEarned = Math.round((this.cashEarned + active.total) * 100) / 100;
       this.servedCount++;
       this.dayServed++;
@@ -2902,30 +2965,27 @@ export class MoulLhanoutEngine {
       return;
     }
 
-    const lightBoost = this.isLowEndDevice || this.isTouchDevice || this.autoQualityDropped ? 0.2 : 0;
+    const lightBoost = this.isLowEndDevice || this.isTouchDevice || this.autoQualityDropped ? 0.1 : 0;
     // Sync lighting smoothly with HUD dayPhase thresholds (<0.48 morning, <0.72 golden, >=0.72 night)
     if (this.dayProgress < 0.48) {
       const t = this.dayProgress / 0.48;
-      this.sunLight.intensity = 1.65 + Math.sin(t * Math.PI) * 0.45;
+      this.sunLight.intensity = 1.2 + Math.sin(t * Math.PI) * 0.25;
       this.sunLight.color.set('#ffe4ba');
-      this.hemiLight.intensity = 0.85 + lightBoost;
-      (this.scene.background as THREE.Color).set('#d2e4f2');
-      if (this.scene.fog) this.scene.fog.color.set('#e5d8c4');
-      this.shopLamp.intensity = 1.8 + lightBoost * 2;
+      this.hemiLight.intensity = 0.56 + lightBoost;
+      (this.scene.background as THREE.Color).set('#b7d5ee');
+      this.shopLamp.intensity = 1.15 + lightBoost;
     } else if (this.dayProgress < 0.72) {
-      this.sunLight.intensity = 1.1;
+      this.sunLight.intensity = 0.92;
       this.sunLight.color.set('#ffad66');
-      this.hemiLight.intensity = 0.65 + lightBoost;
-      (this.scene.background as THREE.Color).set('#e3a87b');
-      if (this.scene.fog) this.scene.fog.color.set('#d4a57d');
-      this.shopLamp.intensity = 2.85 + lightBoost * 2;
+      this.hemiLight.intensity = 0.48 + lightBoost;
+      (this.scene.background as THREE.Color).set('#d99a6c');
+      this.shopLamp.intensity = 1.9 + lightBoost * 1.2;
     } else {
-      this.sunLight.intensity = 0.42;
+      this.sunLight.intensity = 0.36;
       this.sunLight.color.set('#7a94c4');
-      this.hemiLight.intensity = 0.52 + lightBoost;
+      this.hemiLight.intensity = 0.42 + lightBoost;
       (this.scene.background as THREE.Color).set('#1e293d');
-      if (this.scene.fog) this.scene.fog.color.set('#273245');
-      this.shopLamp.intensity = 4.0 + lightBoost * 2;
+      this.shopLamp.intensity = 2.8 + lightBoost * 1.5;
     }
   }
 
@@ -3053,6 +3113,18 @@ export class MoulLhanoutEngine {
       );
       if (!this.streetVisible) {
         this.deliveryVan.group.visible = false;
+      } else {
+        this.vanExhaustAccum += dt;
+        if (this.vanExhaustAccum >= 0.14) {
+          this.vanExhaustAccum = 0;
+          if (this.deliveryVan.getExhaustWorldPos(this._particlePos)) {
+            this.particles.emitVanExhaust(
+              this._particlePos.x,
+              this._particlePos.y,
+              this._particlePos.z,
+            );
+          }
+        }
       }
       if (this.location === 'home') {
         this.deliveryVan.crateStack.visible = false;
@@ -3264,17 +3336,17 @@ export class MoulLhanoutEngine {
 
       if (
         this.renderer.shadowMap.enabled &&
-        !this.isTouchDevice &&
         !this.isLowEndDevice &&
         !this.isSoftwareGl &&
         this.location === 'shop'
       ) {
         this.shadowFrameCount++;
-        if (this.shadowFrameCount >= 45) {
+        if (this.shadowFrameCount >= (this.isTouchDevice ? 60 : 35)) {
           this.shadowFrameCount = 0;
           this.renderer.shadowMap.needsUpdate = true;
         }
       }
+      this.particles.update(dt, this.elapsed, this.dayProgress, this.location);
       this.renderer.render(this.scene, this.camera);
     }
     this.scheduleNextFrame();
@@ -3300,9 +3372,11 @@ export class MoulLhanoutEngine {
     this.clearPaymentBill();
     this.refreshHandMesh();
     this.deliveryVan.dispose();
+    this.particles.dispose();
     disposeObject3D(this.scene);
     disposeSharedModelCaches();
     disposeCachedTextures();
+    disposePbrMaps();
 
     if (this.envRT) {
       this.envRT.dispose();

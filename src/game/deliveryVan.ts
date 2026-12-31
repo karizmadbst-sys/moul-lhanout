@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { createCustomerRig, type CustomerRig } from './models';
 import type { CustomerArch, DeliveryPhase } from './data';
+import { getPbrMaps } from './pbr';
 
 const DRIVER_ARCH: CustomerArch = {
   id: 'supplier_driver',
@@ -90,9 +91,16 @@ function makeVanSideTexture(): THREE.CanvasTexture {
 
 function makeCrateMesh(w = 0.42, h = 0.3, d = 0.36): THREE.Group {
   const g = new THREE.Group();
+  const woodPbr = getPbrMaps('wood', 1, 1);
   const box = new THREE.Mesh(
     new THREE.BoxGeometry(w, h, d),
-    new THREE.MeshStandardMaterial({ color: '#c4975e', roughness: 0.88 }),
+    new THREE.MeshStandardMaterial({
+      color: '#c4975e',
+      roughness: 0.88,
+      normalMap: woodPbr.normalMap,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughnessMap: woodPbr.roughnessMap,
+    }),
   );
   box.position.y = h / 2;
   box.castShadow = true;
@@ -122,6 +130,7 @@ export interface DeliveryVanController {
   group: THREE.Group;
   crateStack: THREE.Group;
   crateHit: THREE.Mesh;
+  getExhaustWorldPos: (out: THREE.Vector3) => boolean;
   update: (
     dt: number,
     elapsed: number,
@@ -149,40 +158,59 @@ export function buildDeliveryVan(scene: THREE.Scene): DeliveryVanController {
   van.position.set(startX, roadY, laneZ);
   group.add(van);
 
-  const whiteMat = new THREE.MeshStandardMaterial({
+  const whiteMat = new THREE.MeshPhysicalMaterial({
     color: '#f2f5f7',
-    roughness: 0.36,
+    roughness: 0.28,
     metalness: 0.14,
+    clearcoat: 0.88,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.2,
   });
-  const blueMat = new THREE.MeshStandardMaterial({
+  const blueMat = new THREE.MeshPhysicalMaterial({
     color: '#1b5a96',
-    roughness: 0.42,
-    metalness: 0.16,
+    roughness: 0.3,
+    metalness: 0.18,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.12,
+    envMapIntensity: 1.2,
   });
   const darkMetal = new THREE.MeshStandardMaterial({
     color: '#232a32',
-    roughness: 0.62,
-    metalness: 0.42,
+    roughness: 0.56,
+    metalness: 0.62,
+    envMapIntensity: 1.0,
   });
-  const glassMat = new THREE.MeshStandardMaterial({
-    color: '#3c627e',
-    roughness: 0.12,
-    metalness: 0.58,
+  const glassMat = new THREE.MeshPhysicalMaterial({
+    color: '#2e516b',
+    roughness: 0.08,
+    metalness: 0.45,
+    clearcoat: 1.0,
+    clearcoatRoughness: 0.06,
+    envMapIntensity: 1.5,
   });
+  const tirePbr = getPbrMaps('asphalt', 2, 2);
   const tireMat = new THREE.MeshStandardMaterial({
     color: '#1c1d20',
     roughness: 0.9,
+    metalness: 0.02,
+    normalMap: tirePbr.normalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughnessMap: tirePbr.roughnessMap,
   });
   const rimMat = new THREE.MeshStandardMaterial({
-    color: '#c8d0d6',
-    roughness: 0.3,
-    metalness: 0.72,
+    color: '#d2dae0',
+    roughness: 0.18,
+    metalness: 0.92,
+    envMapIntensity: 1.4,
   });
   const sideTex = makeVanSideTexture();
-  const sideMat = new THREE.MeshStandardMaterial({
+  const sideMat = new THREE.MeshPhysicalMaterial({
     map: sideTex,
-    roughness: 0.4,
-    metalness: 0.08,
+    roughness: 0.32,
+    metalness: 0.1,
+    clearcoat: 0.72,
+    clearcoatRoughness: 0.16,
+    envMapIntensity: 1.1,
   });
   const blinkMat = new THREE.MeshStandardMaterial({
     color: '#ff9d1a',
@@ -193,19 +221,20 @@ export function buildDeliveryVan(scene: THREE.Scene): DeliveryVanController {
   const headMat = new THREE.MeshStandardMaterial({
     color: '#fff6d8',
     emissive: '#ffe4a0',
-    emissiveIntensity: 0.65,
-    roughness: 0.2,
+    emissiveIntensity: 0.95,
+    roughness: 0.18,
   });
   const tailMat = new THREE.MeshStandardMaterial({
     color: '#b82520',
     emissive: '#ff2b1f',
-    emissiveIntensity: 0.45,
-    roughness: 0.28,
+    emissiveIntensity: 0.8,
+    roughness: 0.24,
   });
 
   // Main cargo box (faces +X)
   const cargo = new THREE.Mesh(new THREE.BoxGeometry(3.85, 2.08, 2.02), whiteMat);
   cargo.position.set(-0.62, 1.48, 0);
+  cargo.castShadow = true;
   cargo.receiveShadow = true;
   van.add(cargo);
 
@@ -451,7 +480,7 @@ export function buildDeliveryVan(scene: THREE.Scene): DeliveryVanController {
 
     // Gentle hazard blinker when stopped / slowing
     const hazardOn = phase === 'unloading' || (phase === 'arriving' && van.position.x > -7);
-    blinkMat.emissiveIntensity = hazardOn && Math.floor(elapsed * 3.5) % 2 === 0 ? 2.4 : 0;
+    blinkMat.emissiveIntensity = hazardOn && Math.floor(elapsed * 3.5) % 2 === 0 ? 2.1 : 0;
 
     if (phase === 'arriving') {
       const dist = parkX - van.position.x;
@@ -534,6 +563,12 @@ export function buildDeliveryVan(scene: THREE.Scene): DeliveryVanController {
     }
   };
 
+  const getExhaustWorldPos = (out: THREE.Vector3): boolean => {
+    if (!group.visible || (currentPhase !== 'arriving' && currentPhase !== 'leaving')) return false;
+    out.set(van.position.x - 2.65, roadY + 0.36, van.position.z + 0.65);
+    return true;
+  };
+
   const dispose = (): void => {
     sideTex.dispose();
     scene.remove(group);
@@ -541,5 +576,5 @@ export function buildDeliveryVan(scene: THREE.Scene): DeliveryVanController {
     scene.remove(crateHit);
   };
 
-  return { group, crateStack, crateHit, update, reset, dispose };
+  return { group, crateStack, crateHit, getExhaustWorldPos, update, reset, dispose };
 }

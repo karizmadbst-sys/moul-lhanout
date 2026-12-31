@@ -8,6 +8,6 @@
   },
   "android": {
     "backgroundColor": "#0a2118",
-    "allowMixedContent": false
+    "allowMixedContent": true
   }
 }

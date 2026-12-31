@@ -24,11 +24,13 @@ import {
   createShopReturnSignTexture,
   createShopSignTexture,
   createShutterTexture,
+  createSidewalkTileTexture,
   createSnackPacketTexture,
   createTerrazzoTexture,
   createWoodTexture,
   createZellijTexture,
 } from './textures';
+import { getPbrMaps } from './pbr';
 
 export interface ColliderBox {
   minX: number;
@@ -824,24 +826,80 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   const awningTex = createAwningTexture();
   const signTex = createShopSignTexture();
 
-  const plasterMat = new THREE.MeshStandardMaterial({ map: plasterTex, roughness: 0.9 });
-  const zellijMat = new THREE.MeshStandardMaterial({
-    map: zellijTex,
-    roughness: 0.25,
-    metalness: 0.08,
+  const plasterPbr = getPbrMaps('plaster', plasterTex.repeat.x, plasterTex.repeat.y);
+  const zellijPbr = getPbrMaps('zellij', zellijTex.repeat.x, zellijTex.repeat.y);
+  const woodPbr = getPbrMaps('wood', woodTex.repeat.x, woodTex.repeat.y);
+  const darkWoodPbr = getPbrMaps('wood', darkWoodTex.repeat.x, darkWoodTex.repeat.y);
+  const floorPbr = getPbrMaps('terrazzo', floorTex.repeat.x, floorTex.repeat.y);
+  const marblePbr = getPbrMaps('marble', 2, 1);
+
+  const plasterMat = new THREE.MeshStandardMaterial({
+    map: plasterTex,
+    normalMap: plasterPbr.normalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughnessMap: plasterPbr.roughnessMap,
+    displacementMap: plasterPbr.displacementMap,
+    displacementScale: 0.011,
+    displacementBias: -0.0055,
+    roughness: 1.0,
+    envMapIntensity: 0.65,
   });
-  const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.65 });
-  const darkWoodMat = new THREE.MeshStandardMaterial({ map: darkWoodTex, roughness: 0.6 });
-  const marbleMat = new THREE.MeshStandardMaterial({
+  const zellijMat = new THREE.MeshPhysicalMaterial({
+    map: zellijTex,
+    normalMap: zellijPbr.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: zellijPbr.roughnessMap,
+    displacementMap: zellijPbr.displacementMap,
+    displacementScale: 0.016,
+    displacementBias: -0.006,
+    roughness: 1.0,
+    metalness: 0.06,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.25,
+  });
+  const woodMat = new THREE.MeshStandardMaterial({
+    map: woodTex,
+    normalMap: woodPbr.normalMap,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: woodPbr.roughnessMap,
+    roughness: 1.0,
+    envMapIntensity: 0.75,
+  });
+  const darkWoodMat = new THREE.MeshStandardMaterial({
+    map: darkWoodTex,
+    normalMap: darkWoodPbr.normalMap,
+    normalScale: new THREE.Vector2(0.6, 0.6),
+    roughnessMap: darkWoodPbr.roughnessMap,
+    roughness: 1.0,
+    envMapIntensity: 0.75,
+  });
+  const marbleMat = new THREE.MeshPhysicalMaterial({
     color: '#ece6da',
-    roughness: 0.22,
-    metalness: 0.05,
+    normalMap: marblePbr.normalMap,
+    normalScale: new THREE.Vector2(0.25, 0.25),
+    roughnessMap: marblePbr.roughnessMap,
+    roughness: 1.0,
+    metalness: 0.04,
+    clearcoat: 0.9,
+    clearcoatRoughness: 0.1,
+    envMapIntensity: 1.15,
   });
 
-  // Floor
+  // Floor (subdivided for true PBR terrazzo slab-joint displacement relief)
   const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(roomW, roomD),
-    new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.45 }),
+    new THREE.PlaneGeometry(roomW, roomD, 36, 48),
+    new THREE.MeshStandardMaterial({
+      map: floorTex,
+      normalMap: floorPbr.normalMap,
+      normalScale: new THREE.Vector2(0.38, 0.38),
+      roughnessMap: floorPbr.roughnessMap,
+      displacementMap: floorPbr.displacementMap,
+      displacementScale: 0.008,
+      displacementBias: -0.004,
+      roughness: 1.0,
+      envMapIntensity: 0.9,
+    }),
   );
   floor.rotation.x = -Math.PI / 2;
   floor.position.z = centerZ;
@@ -857,22 +915,30 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   ceiling.position.set(0, roomH, centerZ);
   shopGroup.add(ceiling);
 
+  // Ceiling timber beams rendered via 1 single GPU InstancedMesh draw call
+  const beamZs: number[] = [];
+  for (let z = frontZ + 1.0; z <= backWallZ - 0.8; z += 1.4) beamZs.push(z);
   const beamGeo = new THREE.BoxGeometry(roomW, 0.14, 0.16);
-  for (let z = frontZ + 1.0; z <= backWallZ - 0.8; z += 1.4) {
-    const beam = new THREE.Mesh(beamGeo, darkWoodMat);
-    beam.position.set(0, roomH - 0.07, z);
-    shopGroup.add(beam);
+  const beamInst = new THREE.InstancedMesh(beamGeo, darkWoodMat, beamZs.length);
+  const beamDummy = new THREE.Object3D();
+  for (let i = 0; i < beamZs.length; i++) {
+    beamDummy.position.set(0, roomH - 0.07, beamZs[i]);
+    beamDummy.updateMatrix();
+    beamInst.setMatrixAt(i, beamDummy.matrix);
   }
+  beamInst.instanceMatrix.needsUpdate = true;
+  beamInst.computeBoundingSphere();
+  shopGroup.add(beamInst);
 
   // Interior walls (left, right, back)
   function addWainscotWall(width: number, x: number, z: number, rotY: number): void {
     const wall = new THREE.Group();
-    const upper = new THREE.Mesh(new THREE.PlaneGeometry(width, roomH - 1.15), plasterMat);
+    const upper = new THREE.Mesh(new THREE.PlaneGeometry(width, roomH - 1.15, 28, 16), plasterMat);
     upper.position.y = 1.15 + (roomH - 1.15) / 2;
     upper.receiveShadow = true;
     wall.add(upper);
 
-    const lower = new THREE.Mesh(new THREE.PlaneGeometry(width, 1.15), zellijMat);
+    const lower = new THREE.Mesh(new THREE.PlaneGeometry(width, 1.15, 40, 12), zellijMat);
     lower.position.y = 1.15 / 2;
     lower.receiveShadow = true;
     wall.add(lower);
@@ -963,10 +1029,12 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   const shutterH = 0.28;
   const shutterTopY = openH - frameTopH; // 2.77
   const shutterY = shutterTopY - shutterH / 2; // 2.63 (y in [2.49, 2.77])
+  const shutterPbr = getPbrMaps('shutter', 2, 2);
   const shutterMat = new THREE.MeshStandardMaterial({
     color: '#4c5e5a',
-    metalness: 0.6,
-    roughness: 0.42,
+    metalness: 0.78,
+    roughness: 0.34,
+    envMapIntensity: 1.2,
   });
   const shutter = new THREE.Mesh(
     new THREE.BoxGeometry(shutterW, shutterH, 0.16),
@@ -980,11 +1048,18 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   const shutterCurtainTex = createShutterTexture();
   const shutterCurtainMat = new THREE.MeshStandardMaterial({
     map: shutterCurtainTex,
-    metalness: 0.52,
-    roughness: 0.46,
+    normalMap: shutterPbr.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: shutterPbr.roughnessMap,
+    displacementMap: shutterPbr.displacementMap,
+    displacementScale: 0.011,
+    displacementBias: -0.0055,
+    metalness: 0.72,
+    roughness: 1.0,
+    envMapIntensity: 1.2,
   });
   const shutterCurtain = new THREE.Mesh(
-    new THREE.BoxGeometry(shutterW - 0.02, 1, 0.055),
+    new THREE.BoxGeometry(shutterW - 0.02, 1, 0.055, 8, 28, 1),
     shutterCurtainMat,
   );
   shutterCurtain.position.set(0, shutterTopY - 0.02, frontZ + 0.02);
@@ -1068,8 +1143,9 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   const homeDoorMat = new THREE.MeshStandardMaterial({ color: '#154f39', roughness: 0.55 });
   const brassMat = new THREE.MeshStandardMaterial({
     color: '#d9b14c',
-    metalness: 0.72,
-    roughness: 0.28,
+    metalness: 0.9,
+    roughness: 0.22,
+    envMapIntensity: 1.45,
   });
 
   const hdTop = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.1, 1.12), homeFrameMat);
@@ -1143,9 +1219,21 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   const sidewalkFrontZ = frontZ - wallThick / 2; // -3.94
   const sidewalkTopY = -0.01;
 
+  const extSidewalkPbr = getPbrMaps('sidewalk', 5, 1);
+  const extSidewalkTex = createSidewalkTileTexture();
+  extSidewalkTex.repeat.set(5, 1);
   const sidewalk = new THREE.Mesh(
-    new THREE.BoxGeometry(14, sidewalkH, sidewalkD),
-    new THREE.MeshStandardMaterial({ color: '#d4c8b4', roughness: 0.8 }),
+    new THREE.BoxGeometry(14, sidewalkH, sidewalkD, 24, 1, 6),
+    new THREE.MeshStandardMaterial({
+      map: extSidewalkTex,
+      normalMap: extSidewalkPbr.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: extSidewalkPbr.roughnessMap,
+      displacementMap: extSidewalkPbr.displacementMap,
+      displacementScale: 0.02,
+      displacementBias: -0.01,
+      roughness: 0.9,
+    }),
   );
   sidewalk.position.set(0, sidewalkTopY - sidewalkH / 2, sidewalkFrontZ - sidewalkD / 2);
   sidewalk.receiveShadow = true;
@@ -1168,38 +1256,76 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   );
   awning.rotation.x = awningAngle;
   awning.castShadow = true;
+  awning.receiveShadow = true;
   shopGroup.add(awning);
 
   const signBoard = new THREE.Mesh(
     new THREE.BoxGeometry(4.6, 1, 0.12),
-    new THREE.MeshStandardMaterial({ map: signTex, roughness: 0.4 }),
+    new THREE.MeshPhysicalMaterial({
+      map: signTex,
+      emissiveMap: signTex,
+      emissive: new THREE.Color('#fff0cc'),
+      emissiveIntensity: 0.34,
+      roughness: 0.28,
+      clearcoat: 0.65,
+      clearcoatRoughness: 0.18,
+    }),
   );
   signBoard.position.set(0, 3.55, frontZ - 0.22);
+  signBoard.castShadow = true;
   shopGroup.add(signBoard);
 
   // Exterior orange crate (resting on sidewalk top y = -0.01)
   const crate = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.42, 0.48), woodMat);
   crate.position.set(2.55, sidewalkTopY + 0.21, frontZ - 0.55);
+  crate.castShadow = true;
+  crate.receiveShadow = true;
   shopGroup.add(crate);
 
-  const orangeMat = new THREE.MeshStandardMaterial({ color: '#e67e22', roughness: 0.58 });
   const orangeGeo = new THREE.SphereGeometry(0.068, 7, 6);
+  const orangeInstMat = new THREE.MeshPhysicalMaterial({
+    color: '#ffffff',
+    roughness: 0.46,
+    clearcoat: 0.22,
+    clearcoatRoughness: 0.45,
+  });
+  const extOranges = new THREE.InstancedMesh(orangeGeo, orangeInstMat, 8);
+  const extDummy = new THREE.Object3D();
+  const extColor = new THREE.Color();
   for (let i = 0; i < 8; i++) {
-    const orange = new THREE.Mesh(orangeGeo, orangeMat);
-    orange.position.set(
+    extDummy.position.set(
       2.35 + (i % 4) * 0.13,
       sidewalkTopY + 0.47 + (i > 3 ? 0.04 : 0),
       frontZ - 0.65 + Math.floor(i / 4) * 0.18,
     );
-    shopGroup.add(orange);
+    extDummy.rotation.set(i * 0.4, i * 0.8, 0);
+    extDummy.scale.setScalar(0.92 + (i % 3) * 0.07);
+    extDummy.updateMatrix();
+    extOranges.setMatrixAt(i, extDummy.matrix);
+    extColor.set('#e67e22').offsetHSL((i % 3 - 1) * 0.015, 0, (i % 2) * 0.03);
+    extOranges.setColorAt(i, extColor);
   }
+  extOranges.instanceMatrix.needsUpdate = true;
+  if (extOranges.instanceColor) extOranges.instanceColor.needsUpdate = true;
+  extOranges.computeBoundingSphere();
+  extOranges.castShadow = true;
+  shopGroup.add(extOranges);
 
   // Exterior potted plant (resting on sidewalk top y = -0.01)
+  const extPotPbr = getPbrMaps('stone', 1, 1);
   const pot = new THREE.Mesh(
     new THREE.CylinderGeometry(0.24, 0.17, 0.36, 10),
-    new THREE.MeshStandardMaterial({ color: '#b55c38', roughness: 0.8 }),
+    new THREE.MeshStandardMaterial({
+      color: '#b55c38',
+      roughness: 0.82,
+      normalMap: extPotPbr.normalMap,
+      normalScale: new THREE.Vector2(0.5, 0.5),
+      roughnessMap: extPotPbr.roughnessMap,
+    }),
   );
   pot.position.set(-2.55, sidewalkTopY + 0.18, frontZ - 0.58);
+  pot.castShadow = true;
+  pot.receiveShadow = true;
   shopGroup.add(pot);
 
   const leafMat = new THREE.MeshStandardMaterial({ color: '#2e6f3e', roughness: 0.78 });
@@ -1210,6 +1336,7 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
       sidewalkTopY + 0.53 + i * 0.08,
       frontZ - 0.58 + (i > 2 ? 0.06 : -0.04),
     );
+    leaf.castShadow = true;
     shopGroup.add(leaf);
   }
 
@@ -1238,7 +1365,7 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
     new THREE.MeshStandardMaterial({
       color: '#fff3d4',
       emissive: '#ffcf70',
-      emissiveIntensity: 2.2,
+      emissiveIntensity: 1.1,
     }),
   );
   bulb.position.set(-0.2, roomH - 0.96, -1.35);
@@ -1744,10 +1871,10 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
     metalness: 0.2,
   });
   const fridgeInnerMat = new THREE.MeshStandardMaterial({
-    color: '#f1f7fd',
-    roughness: 0.4,
-    emissive: '#cde6f7',
-    emissiveIntensity: 0.28,
+    color: '#e5eff7',
+    roughness: 0.48,
+    emissive: '#b8dbf2',
+    emissiveIntensity: 0.08,
   });
 
   const fridgeInnerW = fridgeW - 0.2;
@@ -1836,7 +1963,7 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   glass.position.set(fridgeX + 0.42, fridgeBotH + fridgeInnerH / 2, fridgeZ);
   shopGroup.add(glass);
 
-  const fridgeLight = new THREE.PointLight('#d8f0ff', 2.2, 4.6);
+  const fridgeLight = new THREE.PointLight('#cfeaff', 0.72, 4.2);
   fridgeLight.position.set(fridgeX + 0.25, 1.9, fridgeZ);
   shopGroup.add(fridgeLight);
 
@@ -2196,23 +2323,27 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   fruitCanopy.castShadow = true;
   shopGroup.add(fruitCanopy);
 
-  // Braided garlic & red onion bundles hanging beside the produce stand posts
+  // Braided garlic & red onion bundles hanging beside the produce stand posts (InstancedMesh)
   const garlicMat = new THREE.MeshStandardMaterial({ color: '#f3eee0', roughness: 0.78 });
   const onionMat = new THREE.MeshStandardMaterial({ color: '#9c3d54', roughness: 0.65 });
   const bulbGeo = new THREE.SphereGeometry(0.048, 8, 7);
+  const bulbDummy = new THREE.Object3D();
   for (const [bx, mat] of [
     [-produceW / 2 + 0.08, garlicMat],
     [produceW / 2 - 0.08, onionMat],
   ] as [number, THREE.Material][]) {
-    const braid = new THREE.Group();
+    const braidInst = new THREE.InstancedMesh(bulbGeo, mat, 6);
     for (let i = 0; i < 6; i++) {
-      const b = new THREE.Mesh(bulbGeo, mat);
-      b.position.set((i % 2 === 0 ? -1 : 1) * 0.032, -i * 0.068, -0.02);
-      b.scale.set(1.05, 0.88, 1.05);
-      braid.add(b);
+      bulbDummy.position.set((i % 2 === 0 ? -1 : 1) * 0.032, -i * 0.068, -0.02);
+      bulbDummy.rotation.set(0, i * 0.5, 0);
+      bulbDummy.scale.set(1.05 * (0.94 + (i % 3) * 0.05), 0.88, 1.05 * (0.94 + (i % 3) * 0.05));
+      bulbDummy.updateMatrix();
+      braidInst.setMatrixAt(i, bulbDummy.matrix);
     }
-    braid.position.set(bx, baseTopY + 1.24, produceZ + 0.36);
-    shopGroup.add(braid);
+    braidInst.instanceMatrix.needsUpdate = true;
+    braidInst.computeBoundingSphere();
+    braidInst.position.set(bx, baseTopY + 1.24, produceZ + 0.36);
+    shopGroup.add(braidInst);
   }
 
   // Fresh Moroccan mint bucket (النعناع) sitting beside the fruit stand right edge
@@ -2222,17 +2353,27 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   );
   mintBucket.position.set(-produceW / 2 - 0.26, 0.15, produceZ + 0.06);
   shopGroup.add(mintBucket);
-  const mintMat = new THREE.MeshStandardMaterial({ color: '#2b8a42', roughness: 0.72 });
+  const mintMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.72 });
+  const mintInst = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.075, 0), mintMat, 7);
+  const mintColor = new THREE.Color();
   for (let m = 0; m < 7; m++) {
     const ang = (m / 7) * Math.PI * 2;
-    const sprig = new THREE.Mesh(new THREE.DodecahedronGeometry(0.075, 0), mintMat);
-    sprig.position.set(
+    bulbDummy.position.set(
       -produceW / 2 - 0.26 + Math.cos(ang) * 0.065,
       0.34 + (m % 2) * 0.04,
       produceZ + 0.06 + Math.sin(ang) * 0.065,
     );
-    shopGroup.add(sprig);
+    bulbDummy.rotation.set(m * 0.4, ang, 0);
+    bulbDummy.scale.setScalar(0.9 + (m % 3) * 0.12);
+    bulbDummy.updateMatrix();
+    mintInst.setMatrixAt(m, bulbDummy.matrix);
+    mintColor.set('#2b8a42').offsetHSL((m - 3) * 0.01, 0, (m % 2 === 0 ? 1 : -1) * 0.035);
+    mintInst.setColorAt(m, mintColor);
   }
+  mintInst.instanceMatrix.needsUpdate = true;
+  if (mintInst.instanceColor) mintInst.instanceColor.needsUpdate = true;
+  mintInst.computeBoundingSphere();
+  shopGroup.add(mintInst);
 
   addCollider(0, produceZ, produceW + 0.12, produceD + 0.14);
 
@@ -2624,7 +2765,7 @@ export function buildShop(scene: THREE.Scene): ShopWorld {
   const lanternGlowMat = new THREE.MeshStandardMaterial({
     color: '#ffe8a8',
     emissive: '#ffbe4f',
-    emissiveIntensity: 1.5,
+    emissiveIntensity: 1.05,
   });
   for (const [lx, lz] of [
     [-3.4, 4.9],
@@ -2748,24 +2889,67 @@ export function buildHomeRoom(
   const zellijTex = createZellijTexture();
   zellijTex.repeat.set(4, 1);
 
-  const floorMat = new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.62 });
+  const hFloorPbr = getPbrMaps('terrazzo', 3, 3);
+  const hWallPbr = getPbrMaps('plaster', 2, 1);
+  const hWoodPbr = getPbrMaps('wood', 1, 1);
+  const hZellijPbr = getPbrMaps('zellij', 4, 1);
+
+  const floorMat = new THREE.MeshStandardMaterial({
+    map: floorTex,
+    normalMap: hFloorPbr.normalMap,
+    normalScale: new THREE.Vector2(0.36, 0.36),
+    roughnessMap: hFloorPbr.roughnessMap,
+    displacementMap: hFloorPbr.displacementMap,
+    displacementScale: 0.008,
+    displacementBias: -0.004,
+    roughness: 1.0,
+    envMapIntensity: 0.85,
+  });
   const wallMat = new THREE.MeshStandardMaterial({
     map: wallTex,
+    normalMap: hWallPbr.normalMap,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    roughnessMap: hWallPbr.roughnessMap,
+    displacementMap: hWallPbr.displacementMap,
+    displacementScale: 0.008,
+    displacementBias: -0.004,
     color: '#efe0c8',
-    roughness: 0.9,
+    roughness: 1.0,
+    envMapIntensity: 0.65,
   });
   const ceilMat = new THREE.MeshStandardMaterial({ color: '#e6d7be', roughness: 0.92 });
-  const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.7 });
+  const woodMat = new THREE.MeshStandardMaterial({
+    map: woodTex,
+    normalMap: hWoodPbr.normalMap,
+    normalScale: new THREE.Vector2(0.5, 0.5),
+    roughnessMap: hWoodPbr.roughnessMap,
+    roughness: 1.0,
+    envMapIntensity: 0.75,
+  });
   const darkWoodMat = new THREE.MeshStandardMaterial({ color: '#4c2f18', roughness: 0.68 });
-  const zellijMat = new THREE.MeshStandardMaterial({ map: zellijTex, roughness: 0.42 });
+  const zellijMat = new THREE.MeshPhysicalMaterial({
+    map: zellijTex,
+    normalMap: hZellijPbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: hZellijPbr.roughnessMap,
+    displacementMap: hZellijPbr.displacementMap,
+    displacementScale: 0.014,
+    displacementBias: -0.004,
+    roughness: 1.0,
+    metalness: 0.06,
+    clearcoat: 0.82,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.2,
+  });
   const brassMat = new THREE.MeshStandardMaterial({
     color: '#dfb54f',
-    metalness: 0.78,
-    roughness: 0.25,
+    metalness: 0.9,
+    roughness: 0.22,
+    envMapIntensity: 1.45,
   });
 
   // Floor & ceiling
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(roomW, roomD), floorMat);
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(roomW, roomD, 24, 24), floorMat);
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
   group.add(floor);
@@ -2784,13 +2968,13 @@ export function buildHomeRoom(
 
   // Four enclosing walls with subtle zellij wainscoting
   const addWall = (len: number, x: number, z: number, rotY: number): void => {
-    const wall = new THREE.Mesh(new THREE.PlaneGeometry(len, roomH), wallMat);
+    const wall = new THREE.Mesh(new THREE.PlaneGeometry(len, roomH, 24, 16), wallMat);
     wall.position.set(x, roomH / 2, z);
     wall.rotation.y = rotY;
     wall.receiveShadow = true;
     group.add(wall);
 
-    const dado = new THREE.Mesh(new THREE.PlaneGeometry(len, 0.78), zellijMat);
+    const dado = new THREE.Mesh(new THREE.PlaneGeometry(len, 0.78, 32, 10), zellijMat);
     dado.position.set(
       x + Math.sin(rotY) * 0.01,
       0.39,

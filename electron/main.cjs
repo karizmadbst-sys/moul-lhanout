@@ -54,6 +54,7 @@ async function createMainWindow() {
     minHeight: 450,
     backgroundColor: '#0a2118',
     title: 'مول الحانوت — Moul Lhanout',
+    icon: path.join(__dirname, 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
       contextIsolation: true,

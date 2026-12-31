@@ -1,3 +1,13 @@
+import {
+  doc,
+  getDoc,
+  onSnapshot,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  type Unsubscribe,
+} from 'firebase/firestore';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import type {
   CoopRoomState,
   PlayerLocation,
@@ -29,7 +39,7 @@ export interface NetCallbacks {
 }
 
 const SESSION_KEY = 'moul_lhanout_session_id';
-const SERVER_URL_KEY = 'moul_lhanout_server_url';
+const SERVER_URL_KEY = 'moul_lhanout_server_url'; // LAN server key
 const WS_CONNECT_TIMEOUT_MS = 2500;
 const WS_ROOM_ACK_TIMEOUT_MS = 3500;
 const HTTP_TIMEOUT_MS = 6500;
@@ -39,8 +49,10 @@ export function normalizeServerUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  // Assume http:// for local LAN IPs (e.g., 192.168.43.1:3000 or localhost:3000)
-  return `http://${trimmed}`;
+  if (/^(localhost|127\.|192\.168\.|10\.|172\.(1[6-9]|2\d|3[0-1])\.)/i.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  return `https://${trimmed}`;
 }
 
 export function getServerUrlOverride(): string {
@@ -63,6 +75,21 @@ export function setServerUrlOverride(raw: string): string {
     // Ignore storage errors
   }
   return clean;
+}
+
+export function isLocalOriginUrl(url: string): boolean {
+  try {
+    const h = new URL(url).hostname;
+    return (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      /^192\.168\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
+      /^10\./.test(h)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function discoverLanServer(extraUrl?: string): Promise<string | null> {
@@ -155,6 +182,10 @@ export class CoopNetClient {
   private requestEpoch = 0;
   private offlineHost: OfflineP2PHost | null = null;
   private offlineGuest: OfflineP2PGuest | null = null;
+  private activeServerOverride = '';
+  private signalUnsub: Unsubscribe | null = null;
+  private signalRoomCode: string | null = null;
+  private signalClosed = false;
 
   constructor(callbacks: NetCallbacks) {
     this.cb = callbacks;
@@ -176,9 +207,25 @@ export class CoopNetClient {
     return this.transport === 'p2p_host' || this.transport === 'p2p_guest';
   }
 
+  useServerUrl(raw: string): void {
+    const clean = normalizeServerUrl(raw);
+    if (clean !== this.activeServerOverride) {
+      this.activeServerOverride = clean;
+      this.preferHttp = false;
+      if (this.ws) {
+        const prev = this.ws;
+        this.ws = null;
+        try {
+          prev.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+    }
+  }
+
   private serverBaseUrl(): string {
-    const override = getServerUrlOverride();
-    if (override) return override;
+    if (this.activeServerOverride) return this.activeServerOverride;
     const raw = String(import.meta.env.VITE_SERVER_URL || '').trim().replace(/\/+$/, '');
     if (raw && /^https?:\/\//i.test(raw)) {
       return raw;
@@ -703,6 +750,232 @@ export class CoopNetClient {
     );
   }
 
+  private closeActiveSignalRoom(): void {
+    const unsub = this.signalUnsub;
+    this.signalUnsub = null;
+    if (unsub) {
+      try {
+        unsub();
+      } catch {
+        // Ignore unsubscribe errors
+      }
+    }
+    const code = this.signalRoomCode;
+    const alreadyClosed = this.signalClosed;
+    this.signalRoomCode = null;
+    this.signalClosed = true;
+    if (code && !alreadyClosed) {
+      void updateDoc(doc(db, 'rooms', code), {
+        status: 'closed',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // Room may already be closed by peer or offline
+      });
+    }
+  }
+
+  private randomSixDigitCode(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const arr = new Uint32Array(1);
+      crypto.getRandomValues(arr);
+      return String(100000 + (arr[0] % 900000));
+    }
+    return String(100000 + Math.floor(Math.random() * 900000));
+  }
+
+  private randomHostToken(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(12);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    return `${Date.now().toString(16)}${Math.random().toString(16).slice(2, 14)}`.slice(0, 24);
+  }
+
+  async createSixDigitRoom(name: string): Promise<string> {
+    this.leaveRoom();
+    this.closedByUser = false;
+    const cleanName = (name.trim() || 'مول الحانوت').slice(0, 24);
+    this.playerName = cleanName;
+
+    let chosenCode = '';
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const candidate = this.randomSixDigitCode();
+      const path = `rooms/${candidate}`;
+      try {
+        const snap = await getDoc(doc(db, 'rooms', candidate));
+        if (!snap.exists()) {
+          chosenCode = candidate;
+          break;
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.GET, path);
+      }
+    }
+    if (!chosenCode) {
+      throw new Error('ما قدرناش نلقاو كود خاوي دابا. عاود جرب.');
+    }
+
+    const host = new OfflineP2PHost(cleanName, {
+      displayCode: chosenCode,
+      onLocal: (msg) => {
+        if (this.offlineHost !== host) return;
+        this.dispatchMessage(msg);
+      },
+      onReady: () => {
+        if (this.offlineHost !== host) return;
+        this.transport = 'p2p_host';
+        this.roomCode = chosenCode;
+        this.cb.onConnectionChange?.(true);
+      },
+      onDisconnect: () => {
+        if (this.offlineHost !== host) return;
+        this.cb.onConnectionChange?.(false);
+      },
+      onFailed: (msg) => {
+        if (this.offlineHost !== host) return;
+        this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+      },
+    });
+    this.offlineHost = host;
+    this.transport = 'p2p_host';
+    this.roomCode = chosenCode;
+
+    const offer = await host.createRawOffer(true);
+    if (offer.length > 12000) {
+      host.close();
+      this.offlineHost = null;
+      this.transport = 'none';
+      this.roomCode = null;
+      throw new Error('بيانات الاتصال كبيرة بزاف. عاود جرب.');
+    }
+
+    const roomRef = doc(db, 'rooms', chosenCode);
+    const roomPath = `rooms/${chosenCode}`;
+    const hostToken = this.randomHostToken();
+    try {
+      await setDoc(roomRef, {
+        status: 'waiting',
+        hostName: cleanName,
+        hostToken,
+        offer,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      host.close();
+      this.offlineHost = null;
+      this.transport = 'none';
+      this.roomCode = null;
+      handleFirestoreError(err, OperationType.CREATE, roomPath);
+    }
+
+    this.signalRoomCode = chosenCode;
+    this.signalClosed = false;
+    let answerApplied = false;
+
+    this.signalUnsub = onSnapshot(
+      roomRef,
+      (snap) => {
+        if (this.offlineHost !== host || this.closedByUser || answerApplied) return;
+        if (!snap.exists()) return;
+        const data = snap.data() as { status?: string; answer?: string };
+        if (data.status === 'joined' && typeof data.answer === 'string' && data.answer.length >= 10) {
+          answerApplied = true;
+          void host
+            .acceptRawAnswer(data.answer)
+            .then(() => {
+              this.closeActiveSignalRoom();
+            })
+            .catch((err) => {
+              this.cb.onError?.(
+                err instanceof Error ? err.message : 'تعذر قبول اتصال صاحبك.',
+                'OFFLINE_CONNECT_FAILED',
+              );
+            });
+        }
+      },
+      (err) => {
+        if (this.closedByUser || answerApplied) return;
+        handleFirestoreError(err, OperationType.GET, roomPath);
+      },
+    );
+
+    host.emitHostLobby();
+    return chosenCode;
+  }
+
+  async joinSixDigitRoom(codeRaw: string, name: string): Promise<void> {
+    const code = normalizeRoomCode(codeRaw);
+    if (!/^[1-9][0-9]{5}$/.test(code)) {
+      throw new Error('كتب كود البيت مكون من 6 أرقام (مثال: 482917)!');
+    }
+    this.leaveRoom();
+    this.closedByUser = false;
+    const cleanName = (name.trim() || 'صاحبي').slice(0, 24);
+    this.playerName = cleanName;
+
+    const roomRef = doc(db, 'rooms', code);
+    const roomPath = `rooms/${code}`;
+    let data: { status?: string; offer?: string } | null = null;
+    try {
+      const snap = await getDoc(roomRef);
+      if (!snap.exists()) {
+        throw new Error('هاد الكود ما كاينش! تأكد من 6 أرقام.');
+      }
+      data = snap.data() as { status?: string; offer?: string };
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('هاد الكود')) throw err;
+      handleFirestoreError(err, OperationType.GET, roomPath);
+    }
+
+    if (!data || data.status !== 'waiting' || typeof data.offer !== 'string') {
+      throw new Error('هاد البيت عامر ولا تسد! طلب من صاحبك كود جديد.');
+    }
+
+    const guest = new OfflineP2PGuest(cleanName, {
+      onMessage: (msg) => {
+        if (this.offlineGuest !== guest) return;
+        this.dispatchMessage(msg);
+      },
+      onDisconnect: () => {
+        if (this.offlineGuest !== guest) return;
+        this.cb.onConnectionChange?.(false);
+      },
+      onFailed: (msg) => {
+        if (this.offlineGuest !== guest) return;
+        this.cb.onError?.(msg, 'OFFLINE_CONNECT_FAILED');
+      },
+    });
+    this.offlineGuest = guest;
+    this.transport = 'p2p_guest';
+    this.roomCode = code;
+
+    const answer = await guest.createRawAnswer(data.offer, true);
+    if (answer.length > 12000) {
+      guest.close();
+      this.offlineGuest = null;
+      this.transport = 'none';
+      this.roomCode = null;
+      throw new Error('بيانات الاتصال كبيرة بزاف. عاود جرب.');
+    }
+
+    try {
+      await updateDoc(roomRef, {
+        status: 'joined',
+        answer,
+        guestName: cleanName,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      guest.close();
+      this.offlineGuest = null;
+      this.transport = 'none';
+      this.roomCode = null;
+      handleFirestoreError(err, OperationType.UPDATE, roomPath);
+    }
+  }
+
   async startOfflineHost(name: string): Promise<string> {
     this.leaveRoom();
     this.closedByUser = false;
@@ -764,6 +1037,7 @@ export class CoopNetClient {
   }
 
   cancelOfflineSetup(): void {
+    this.closeActiveSignalRoom();
     const h = this.offlineHost;
     const g = this.offlineGuest;
     this.offlineHost = null;
@@ -783,6 +1057,7 @@ export class CoopNetClient {
     this.clearConnectTimeout();
     this.clearRoomAckTimeout();
     this.stopHttpPolling();
+    this.closeActiveSignalRoom();
     const h = this.offlineHost;
     const g = this.offlineGuest;
     this.offlineHost = null;

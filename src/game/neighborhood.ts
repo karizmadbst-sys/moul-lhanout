@@ -13,6 +13,26 @@ import {
   createSidewalkTileTexture,
   createWoodTexture,
 } from './textures';
+import { getPbrMaps } from './pbr';
+
+interface OutdoorInstanceEntry {
+  matrix: THREE.Matrix4;
+  color?: THREE.Color;
+}
+
+interface OutdoorInstanceCollector {
+  pickets: THREE.Matrix4[];
+  balconyFlowers: THREE.Matrix4[];
+  winSills: THREE.Matrix4[];
+  winLintels: THREE.Matrix4[];
+  winShutters: OutdoorInstanceEntry[];
+  lampPlinths: THREE.Matrix4[];
+  lampShafts: THREE.Matrix4[];
+  lampCaps: THREE.Matrix4[];
+  lampLanterns: THREE.Matrix4[];
+}
+
+const _instDummy = new THREE.Object3D();
 
 export interface NeighborhoodController {
   group: THREE.Group;
@@ -96,14 +116,18 @@ function addCastIronBalcony(
   slabMat: THREE.MeshStandardMaterial,
   potMat: THREE.MeshStandardMaterial,
   plantMat: THREE.MeshStandardMaterial,
-  flowerMat: THREE.MeshStandardMaterial,
   facing: 1 | -1,
+  worldOffsetX: number,
+  worldOffsetZ: number,
+  collector: OutdoorInstanceCollector,
 ): void {
   const bGroup = new THREE.Group();
   const depth = 0.68;
 
   const slab = new THREE.Mesh(new THREE.BoxGeometry(width + 0.12, 0.13, depth), slabMat);
   slab.position.set(0, 0, (depth / 2) * facing);
+  slab.castShadow = true;
+  slab.receiveShadow = true;
   bGroup.add(slab);
 
   // Front top rail & bottom rail
@@ -127,13 +151,15 @@ function addCastIronBalcony(
     bGroup.add(cornerPost);
   }
 
-  // Vertical iron pickets
+  // Vertical iron pickets collected into a single GPU InstancedMesh
   const count = Math.max(5, Math.floor(width / 0.22));
   for (let i = 1; i < count; i++) {
     const px = -width / 2 + (width / count) * i;
-    const picket = new THREE.Mesh(new THREE.BoxGeometry(0.025, railH, 0.025), ironMat);
-    picket.position.set(px, railH / 2, frontZ);
-    bGroup.add(picket);
+    _instDummy.position.set(worldOffsetX + x + px, y + railH / 2, worldOffsetZ + z + frontZ);
+    _instDummy.rotation.set(0, 0, 0);
+    _instDummy.scale.set(1, 1, 1);
+    _instDummy.updateMatrix();
+    collector.pickets.push(_instDummy.matrix.clone());
   }
 
   // Small terracotta flower pot on balcony corner
@@ -145,13 +171,15 @@ function addCastIronBalcony(
   bush.position.set(potX, 0.36, (depth * 0.55) * facing);
   bGroup.add(bush);
   for (let i = 0; i < 3; i++) {
-    const flower = new THREE.Mesh(new THREE.SphereGeometry(0.045, 7, 7), flowerMat);
-    flower.position.set(
-      potX + (i - 1) * 0.08,
-      0.42 + (i % 2) * 0.06,
-      (depth * 0.55) * facing + 0.08 * facing,
+    _instDummy.position.set(
+      worldOffsetX + x + potX + (i - 1) * 0.08,
+      y + 0.42 + (i % 2) * 0.06,
+      worldOffsetZ + z + (depth * 0.55) * facing + 0.08 * facing,
     );
-    bGroup.add(flower);
+    _instDummy.rotation.set(0, i * 0.9, 0);
+    _instDummy.scale.setScalar(0.9 + (i % 2) * 0.2);
+    _instDummy.updateMatrix();
+    collector.balconyFlowers.push(_instDummy.matrix.clone());
   }
 
   bGroup.position.set(x, y, z);
@@ -237,8 +265,8 @@ function buildMoroccanBuilding(
   spec: BuildingSpec,
   shared: {
     winTex: THREE.CanvasTexture;
-    litWinMat: THREE.MeshStandardMaterial;
-    unlitWinMat: THREE.MeshStandardMaterial;
+    litWinMat: THREE.MeshPhysicalMaterial;
+    unlitWinMat: THREE.MeshPhysicalMaterial;
     recessMat: THREE.MeshStandardMaterial;
     laundryMats: THREE.MeshStandardMaterial[];
     ironMat: THREE.MeshStandardMaterial;
@@ -246,10 +274,14 @@ function buildMoroccanBuilding(
     potMat: THREE.MeshStandardMaterial;
     plantMat: THREE.MeshStandardMaterial;
     flowerMat: THREE.MeshStandardMaterial;
+    plasterPbr: ReturnType<typeof getPbrMaps>;
+    woodPbr: ReturnType<typeof getPbrMaps>;
+    shutterPbr: ReturnType<typeof getPbrMaps>;
     redAwningTex: THREE.CanvasTexture;
     greenAwningTex: THREE.CanvasTexture;
     nightWindowMats: THREE.MeshStandardMaterial[];
     laundryItems: THREE.Mesh[];
+    collector: OutdoorInstanceCollector;
   },
 ): void {
   const group = new THREE.Group();
@@ -260,13 +292,31 @@ function buildMoroccanBuilding(
     spec.trimColor,
     floors,
   );
-  const wallMat = new THREE.MeshStandardMaterial({ map: wallTex, roughness: 0.88 });
-  const sideMat = new THREE.MeshStandardMaterial({ color: spec.baseColor, roughness: 0.92 });
+  const wallMat = new THREE.MeshStandardMaterial({
+    map: wallTex,
+    normalMap: shared.plasterPbr.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: shared.plasterPbr.roughnessMap,
+    displacementMap: shared.plasterPbr.displacementMap,
+    displacementScale: 0.032,
+    displacementBias: -0.016,
+    roughness: 0.9,
+  });
+  const sideMat = new THREE.MeshStandardMaterial({
+    color: spec.baseColor,
+    normalMap: shared.plasterPbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: shared.plasterPbr.roughnessMap,
+    displacementMap: shared.plasterPbr.displacementMap,
+    displacementScale: 0.032,
+    displacementBias: -0.016,
+    roughness: 0.92,
+  });
 
-  // Main building volume anchored at street sidewalk top (y = -0.01)
+  // Main building volume anchored at street sidewalk top (y = -0.01) with subdivided geometry for plaster displacement
   const baseY = -0.01;
   const body = new THREE.Mesh(
-    new THREE.BoxGeometry(width, height, depth),
+    new THREE.BoxGeometry(width, height, depth, 8, 10, 4),
     [sideMat, sideMat, _roofMat, _roofMat, facing === 1 ? wallMat : sideMat, facing === -1 ? wallMat : sideMat],
   );
   body.position.set(0, baseY + height / 2, (-depth / 2) * facing);
@@ -283,7 +333,7 @@ function buildMoroccanBuilding(
 
   const parapetH = 0.65;
   const frontParapet = new THREE.Mesh(
-    new THREE.BoxGeometry(width, parapetH, 0.22),
+    new THREE.BoxGeometry(width, parapetH, 0.22, 6, 2, 1),
     wallMat,
   );
   frontParapet.position.set(0, baseY + height + 0.16 + parapetH / 2, -0.1 * facing);
@@ -316,12 +366,8 @@ function buildMoroccanBuilding(
   addSatelliteDish(group, width * 0.18, baseY + height + 1.85, (-depth * 0.45) * facing);
 
   const faceZ = 0.01 * facing;
-  const shutterMat = new THREE.MeshStandardMaterial({
-    color: spec.shutterColor,
-    roughness: 0.62,
-  });
 
-  // Ground-floor arched residential door
+  // Ground-floor arched residential door (wood PBR)
   const doorW = 1.38;
   const doorH = 2.48;
   const doorX = spec.shopSign ? -width * 0.3 : 0;
@@ -329,10 +375,14 @@ function buildMoroccanBuilding(
     new THREE.BoxGeometry(doorW, doorH, 0.12),
     new THREE.MeshStandardMaterial({
       map: createMoroccanDoorTexture(spec.doorColor),
-      roughness: 0.58,
+      normalMap: shared.woodPbr.normalMap,
+      normalScale: new THREE.Vector2(0.6, 0.6),
+      roughnessMap: shared.woodPbr.roughnessMap,
+      roughness: 0.66,
     }),
   );
   door.position.set(doorX, baseY + doorH / 2, faceZ + 0.05 * facing);
+  door.receiveShadow = true;
   group.add(door);
 
   // Small stone step at doorway
@@ -376,25 +426,40 @@ function buildMoroccanBuilding(
     // Half-rolled metal shutter lip
     const rollBox = new THREE.Mesh(
       new THREE.BoxGeometry(sfW, 0.28, 0.18),
-      _rollBoxMat,
+      new THREE.MeshStandardMaterial({
+        color: '#55615e',
+        metalness: 0.58,
+        roughness: 0.42,
+        normalMap: shared.shutterPbr.normalMap,
+        normalScale: new THREE.Vector2(0.7, 0.7),
+        roughnessMap: shared.shutterPbr.roughnessMap,
+      }),
     );
     rollBox.position.set(sfX, baseY + sfH - 0.14, faceZ + 0.08 * facing);
     group.add(rollBox);
 
-    // Arabic shop sign board
+    // Arabic shop sign board with subtle glossy clearcoat & warm dusk glow
+    const signTex = createShopFacadeSignTexture(
+      spec.shopSign.title,
+      spec.shopSign.subtitle,
+      spec.shopSign.bg,
+      spec.shopSign.accent,
+    );
+    const signMat = new THREE.MeshPhysicalMaterial({
+      map: signTex,
+      emissiveMap: signTex,
+      emissive: new THREE.Color('#ffdfa0'),
+      emissiveIntensity: 0.22,
+      roughness: 0.34,
+      clearcoat: 0.58,
+      clearcoatRoughness: 0.22,
+    });
     const sign = new THREE.Mesh(
       new THREE.BoxGeometry(sfW + 0.16, 0.72, 0.12),
-      new THREE.MeshStandardMaterial({
-        map: createShopFacadeSignTexture(
-          spec.shopSign.title,
-          spec.shopSign.subtitle,
-          spec.shopSign.bg,
-          spec.shopSign.accent,
-        ),
-        roughness: 0.45,
-      }),
+      signMat,
     );
     sign.position.set(sfX, baseY + sfH + 0.4, faceZ + 0.12 * facing);
+    shared.nightWindowMats.push(signMat);
     group.add(sign);
 
     // Sloped cloth awning
@@ -406,6 +471,7 @@ function buildMoroccanBuilding(
     );
     awn.position.set(sfX, baseY + sfH - 0.12, faceZ + 0.52 * facing);
     awn.rotation.x = 0.26 * facing;
+    awn.castShadow = true;
     group.add(awn);
   }
 
@@ -436,34 +502,40 @@ function buildMoroccanBuilding(
       winPane.position.set(wx, adjustedY, faceZ + 0.04 * facing);
       group.add(winPane);
 
-      // Stone sill + header lintel
-      const sill = new THREE.Mesh(
-        new THREE.BoxGeometry(wW + 0.26, 0.09, 0.22),
-        shared.slabMat,
+      // Stone sill + header lintel collected into GPU InstancedMeshes
+      _instDummy.position.set(
+        spec.x + wx,
+        adjustedY - wH / 2 - 0.03,
+        spec.zFront + faceZ + 0.1 * facing,
       );
-      sill.position.set(wx, adjustedY - wH / 2 - 0.03, faceZ + 0.1 * facing);
-      group.add(sill);
+      _instDummy.rotation.set(0, 0, 0);
+      _instDummy.scale.set(1, 1, 1);
+      _instDummy.updateMatrix();
+      shared.collector.winSills.push(_instDummy.matrix.clone());
 
-      const lintel = new THREE.Mesh(
-        new THREE.BoxGeometry(wW + 0.2, 0.1, 0.14),
-        shared.slabMat,
+      _instDummy.position.set(
+        spec.x + wx,
+        adjustedY + wH / 2 + 0.04,
+        spec.zFront + faceZ + 0.07 * facing,
       );
-      lintel.position.set(wx, adjustedY + wH / 2 + 0.04, faceZ + 0.07 * facing);
-      group.add(lintel);
+      _instDummy.updateMatrix();
+      shared.collector.winLintels.push(_instDummy.matrix.clone());
 
-      // Open louvered wooden shutters flanking window
+      // Open louvered wooden shutters flanking window (collected into 1 GPU InstancedMesh with per-instance color!)
+      const shutterColor = new THREE.Color(spec.shutterColor);
       for (const side of [-1, 1] as const) {
-        const shutter = new THREE.Mesh(
-          new THREE.BoxGeometry(0.32, wH, 0.045),
-          shutterMat,
-        );
-        shutter.position.set(
-          wx + side * (wW / 2 + 0.18),
+        _instDummy.position.set(
+          spec.x + wx + side * (wW / 2 + 0.18),
           adjustedY,
-          faceZ + 0.075 * facing,
+          spec.zFront + faceZ + 0.075 * facing,
         );
-        shutter.rotation.y = side * -0.18 * facing;
-        group.add(shutter);
+        _instDummy.rotation.set(0, side * -0.18 * facing, 0);
+        _instDummy.scale.set(1, wH / 1.28, 1);
+        _instDummy.updateMatrix();
+        shared.collector.winShutters.push({
+          matrix: _instDummy.matrix.clone(),
+          color: shutterColor,
+        });
       }
 
       // Balcony on center column of lower upper floors
@@ -478,8 +550,10 @@ function buildMoroccanBuilding(
           shared.slabMat,
           shared.potMat,
           shared.plantMat,
-          shared.flowerMat,
           facing,
+          spec.x,
+          spec.zFront,
+          shared.collector,
         );
 
         // Optional hanging laundry line on upper balcony
@@ -539,31 +613,28 @@ function buildStreetLamp(
   scene: THREE.Object3D,
   x: number,
   z: number,
-  nightLampMats: THREE.MeshStandardMaterial[],
-  poleMat: THREE.MeshStandardMaterial,
+  collector: OutdoorInstanceCollector,
 ): THREE.PointLight | null {
-  const g = new THREE.Group();
   const baseY = -0.01;
 
-  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.2, 0.55, 8), poleMat);
-  plinth.position.y = baseY + 0.275;
-  g.add(plinth);
+  _instDummy.rotation.set(0, 0, 0);
+  _instDummy.scale.set(1, 1, 1);
 
-  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.09, 3.85, 8), poleMat);
-  shaft.position.y = baseY + 2.45;
-  g.add(shaft);
+  _instDummy.position.set(x, baseY + 0.275, z);
+  _instDummy.updateMatrix();
+  collector.lampPlinths.push(_instDummy.matrix.clone());
 
-  const cap = new THREE.Mesh(new THREE.ConeGeometry(0.24, 0.18, 6), poleMat);
-  cap.position.y = baseY + 4.72;
-  g.add(cap);
+  _instDummy.position.set(x, baseY + 2.45, z);
+  _instDummy.updateMatrix();
+  collector.lampShafts.push(_instDummy.matrix.clone());
 
-  const glassMat = nightLampMats[0];
-  const lantern = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.12, 0.38, 6), glassMat);
-  lantern.position.y = baseY + 4.46;
-  g.add(lantern);
+  _instDummy.position.set(x, baseY + 4.72, z);
+  _instDummy.updateMatrix();
+  collector.lampCaps.push(_instDummy.matrix.clone());
 
-  g.position.set(x, 0, z);
-  scene.add(g);
+  _instDummy.position.set(x, baseY + 4.46, z);
+  _instDummy.updateMatrix();
+  collector.lampLanterns.push(_instDummy.matrix.clone());
 
   // Subtle real warm illumination only on central street lamps on stronger non-touch GPUs
   const nav =
@@ -596,23 +667,47 @@ function buildCityTree(
 ): void {
   const g = new THREE.Group();
   const baseY = -0.01;
-  const planterMat = new THREE.MeshStandardMaterial({ color: '#b9aa94', roughness: 0.88 });
-  const soilMat = new THREE.MeshStandardMaterial({ color: '#593d28', roughness: 0.96 });
-  const trunkMat = new THREE.MeshStandardMaterial({ color: '#6b4a2e', roughness: 0.9 });
+  const stonePbr = getPbrMaps('stone', 1, 1);
+  const barkPbr = getPbrMaps('bark', 1, 2);
+  const planterMat = new THREE.MeshStandardMaterial({
+    color: '#b9aa94',
+    normalMap: stonePbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: stonePbr.roughnessMap,
+    roughness: 0.9,
+  });
+  const soilMat = new THREE.MeshStandardMaterial({
+    color: '#593d28',
+    roughnessMap: barkPbr.roughnessMap,
+    roughness: 0.96,
+  });
+  const trunkMat = new THREE.MeshStandardMaterial({
+    color: '#6b4a2e',
+    normalMap: barkPbr.normalMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: barkPbr.roughnessMap,
+    displacementMap: barkPbr.displacementMap,
+    displacementScale: 0.022,
+    displacementBias: -0.011,
+    roughness: 0.92,
+  });
 
   // Square sandstone sidewalk tree bed
   const planter = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.28, 1.1), planterMat);
   planter.position.y = baseY + 0.14;
+  planter.castShadow = true;
   planter.receiveShadow = true;
   g.add(planter);
 
   const soil = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.04, 0.92), soilMat);
   soil.position.y = baseY + 0.28;
+  soil.receiveShadow = true;
   g.add(soil);
 
   if (type === 'orange') {
-    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.13, 1.9, 8), trunkMat);
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.13, 1.9, 10, 6), trunkMat);
     trunk.position.y = baseY + 1.15;
+    trunk.castShadow = true;
     g.add(trunk);
 
     const canopyGroup = new THREE.Group();
@@ -632,25 +727,38 @@ function buildCityTree(
         leafMats[idx % leafMats.length],
       );
       puff.position.set(px, py, pz);
+      puff.castShadow = true;
       canopyGroup.add(puff);
     });
 
-    // Little Moroccan bitter oranges nestled in the crown
-    const orgMat = new THREE.MeshStandardMaterial({ color: '#e67e22', roughness: 0.45 });
+    // Little Moroccan bitter oranges nestled in the crown (1 InstancedMesh)
+    const orgMat = new THREE.MeshPhysicalMaterial({
+      color: '#e67e22',
+      roughness: 0.44,
+      clearcoat: 0.22,
+      clearcoatRoughness: 0.4,
+    });
     const orgGeo = new THREE.SphereGeometry(0.06, 6, 6);
+    const orgInst = new THREE.InstancedMesh(orgGeo, orgMat, 6);
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * Math.PI * 2;
-      const org = new THREE.Mesh(orgGeo, orgMat);
-      org.position.set(Math.cos(a) * 0.62, 0.1 + (i % 3) * 0.16, Math.sin(a) * 0.62);
-      canopyGroup.add(org);
+      _instDummy.position.set(Math.cos(a) * 0.62, 0.1 + (i % 3) * 0.16, Math.sin(a) * 0.62);
+      _instDummy.rotation.set(0, 0, 0);
+      _instDummy.scale.setScalar(0.92 + (i % 2) * 0.14);
+      _instDummy.updateMatrix();
+      orgInst.setMatrixAt(i, _instDummy.matrix);
     }
+    orgInst.instanceMatrix.needsUpdate = true;
+    orgInst.computeBoundingSphere();
+    canopyGroup.add(orgInst);
     g.add(canopyGroup);
     swayList.push(canopyGroup);
   } else {
-    // Tall Moroccan palm silhouette
-    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 4.6, 8), trunkMat);
+    // Tall Moroccan palm silhouette with displaced bark trunk
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.19, 4.6, 10, 10), trunkMat);
     trunk.position.y = baseY + 2.4;
     trunk.rotation.z = 0.04;
+    trunk.castShadow = true;
     g.add(trunk);
 
     const crown = new THREE.Group();
@@ -666,10 +774,12 @@ function buildCityTree(
       const blade = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.04, 1.9), frondMat);
       blade.position.set(0, 0.1, 0.92);
       blade.rotation.x = 0.36;
+      blade.castShadow = true;
       frond.add(blade);
       const tip = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.03, 0.9), frondMat);
       tip.position.set(0, -0.45, 2.02);
       tip.rotation.x = 0.85;
+      tip.castShadow = true;
       frond.add(tip);
       crown.add(frond);
     }
@@ -681,18 +791,39 @@ function buildCityTree(
   scene.add(g);
 }
 
-function buildParkedScooter(scene: THREE.Object3D, x: number, z: number, rotY: number): void {
+function buildParkedScooter(
+  scene: THREE.Object3D,
+  x: number,
+  z: number,
+  rotY: number,
+  nightLampMats: THREE.MeshStandardMaterial[],
+): void {
   const g = new THREE.Group();
   const baseY = -0.09; // parked right beside curb on road edge
-  const tireMat = new THREE.MeshStandardMaterial({ color: '#1c1d1f', roughness: 0.88 });
-  const rimMat = new THREE.MeshStandardMaterial({ color: '#b9c0c4', metalness: 0.72, roughness: 0.28 });
-  const bodyMat = new THREE.MeshStandardMaterial({ color: '#b83c2a', roughness: 0.32, metalness: 0.25 });
+  const tirePbr = getPbrMaps('asphalt', 1, 1);
+  const tireMat = new THREE.MeshStandardMaterial({
+    color: '#1c1d1f',
+    roughness: 0.88,
+    normalMap: tirePbr.normalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    roughnessMap: tirePbr.roughnessMap,
+  });
+  const rimMat = new THREE.MeshStandardMaterial({ color: '#c8d0d6', metalness: 0.88, roughness: 0.22 });
+  const bodyMat = new THREE.MeshPhysicalMaterial({
+    color: '#b83c2a',
+    roughness: 0.24,
+    metalness: 0.28,
+    clearcoat: 0.95,
+    clearcoatRoughness: 0.1,
+    envMapIntensity: 1.3,
+  });
   const seatMat = new THREE.MeshStandardMaterial({ color: '#2b241f', roughness: 0.78 });
 
   for (const wz of [-0.52, 0.52]) {
     const tire = new THREE.Mesh(new THREE.TorusGeometry(0.24, 0.06, 6, 12), tireMat);
     tire.rotation.y = Math.PI / 2;
     tire.position.set(0, baseY + 0.3, wz);
+    tire.castShadow = true;
     g.add(tire);
     const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.06, 10), rimMat);
     rim.rotation.z = Math.PI / 2;
@@ -702,15 +833,18 @@ function buildParkedScooter(scene: THREE.Object3D, x: number, z: number, rotY: n
 
   const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.28, 0.96), bodyMat);
   chassis.position.set(0, baseY + 0.54, 0);
+  chassis.castShadow = true;
   g.add(chassis);
 
   const seat = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.1, 0.52), seatMat);
   seat.position.set(0, baseY + 0.72, -0.18);
+  seat.castShadow = true;
   g.add(seat);
 
   const shield = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.54, 0.12), bodyMat);
   shield.position.set(0, baseY + 0.78, 0.42);
   shield.rotation.x = -0.22;
+  shield.castShadow = true;
   g.add(shield);
 
   const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.56, 8), rimMat);
@@ -718,10 +852,13 @@ function buildParkedScooter(scene: THREE.Object3D, x: number, z: number, rotY: n
   bar.position.set(0, baseY + 1.04, 0.38);
   g.add(bar);
 
-  const lamp = new THREE.Mesh(
-    new THREE.SphereGeometry(0.07, 10, 10),
-    new THREE.MeshStandardMaterial({ color: '#fff2cc', emissive: '#ffdf8c', emissiveIntensity: 0.3 }),
-  );
+  const scooterLampMat = new THREE.MeshStandardMaterial({
+    color: '#fff2cc',
+    emissive: '#ffdf8c',
+    emissiveIntensity: 0.4,
+  });
+  nightLampMats.push(scooterLampMat);
+  const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.07, 10, 10), scooterLampMat);
   lamp.position.set(0, baseY + 0.98, 0.48);
   g.add(lamp);
 
@@ -730,10 +867,15 @@ function buildParkedScooter(scene: THREE.Object3D, x: number, z: number, rotY: n
   scene.add(g);
 }
 
-function buildDistantMinaretAndSkyline(scene: THREE.Object3D): void {
-  const skyMatA = new THREE.MeshStandardMaterial({ color: '#d7b590', roughness: 0.96 });
-  const skyMatB = new THREE.MeshStandardMaterial({ color: '#cbb39b', roughness: 0.96 });
-  const skyMatC = new THREE.MeshStandardMaterial({ color: '#e2ceb2', roughness: 0.96 });
+function buildDistantMinaretAndSkyline(
+  scene: THREE.Object3D,
+  nightLampMats: THREE.MeshStandardMaterial[],
+): void {
+  const skyStonePbr = getPbrMaps('stone', 2, 3);
+  const zellijPbr = getPbrMaps('zellij', 2, 1);
+  const skyMatA = new THREE.MeshStandardMaterial({ color: '#d7b590', roughness: 0.96, roughnessMap: skyStonePbr.roughnessMap });
+  const skyMatB = new THREE.MeshStandardMaterial({ color: '#cbb39b', roughness: 0.96, roughnessMap: skyStonePbr.roughnessMap });
+  const skyMatC = new THREE.MeshStandardMaterial({ color: '#e2ceb2', roughness: 0.96, roughnessMap: skyStonePbr.roughnessMap });
 
   const silhouettes: [number, number, number, number, number][] = [
     [-28, -26, 9, 15, 7],
@@ -752,12 +894,27 @@ function buildDistantMinaretAndSkyline(scene: THREE.Object3D): void {
 
   // Classic square Moroccan mosque minaret visible down the street gap
   const minaret = new THREE.Group();
-  const minColor = new THREE.MeshStandardMaterial({ color: '#d9ab7c', roughness: 0.92 });
-  const tileBandMat = new THREE.MeshStandardMaterial({ color: '#1b6b54', roughness: 0.48 });
+  const minColor = new THREE.MeshStandardMaterial({
+    color: '#d9ab7c',
+    normalMap: skyStonePbr.normalMap,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: skyStonePbr.roughnessMap,
+    roughness: 0.92,
+  });
+  const tileBandMat = new THREE.MeshPhysicalMaterial({
+    color: '#1b6b54',
+    normalMap: zellijPbr.normalMap,
+    normalScale: new THREE.Vector2(0.75, 0.75),
+    roughnessMap: zellijPbr.roughnessMap,
+    roughness: 0.28,
+    clearcoat: 0.88,
+    clearcoatRoughness: 0.14,
+  });
   const goldMat = new THREE.MeshStandardMaterial({
     color: '#e0b857',
-    metalness: 0.78,
-    roughness: 0.24,
+    metalness: 0.85,
+    roughness: 0.2,
+    envMapIntensity: 1.4,
   });
 
   const tower = new THREE.Mesh(new THREE.BoxGeometry(3.4, 21.5, 3.4), minColor);
@@ -775,6 +932,18 @@ function buildDistantMinaretAndSkyline(scene: THREE.Object3D): void {
   const lantern = new THREE.Mesh(new THREE.BoxGeometry(1.75, 2.7, 1.75), minColor);
   lantern.position.y = 23.1;
   minaret.add(lantern);
+
+  // Warm glowing minaret balcony ring at dusk/night for bloom accent
+  const minaretBeaconMat = new THREE.MeshStandardMaterial({
+    color: '#ffe4a6',
+    emissive: '#ffb84d',
+    emissiveIntensity: 0.25,
+    roughness: 0.2,
+  });
+  nightLampMats.push(minaretBeaconMat);
+  const beaconBand = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.46, 1.86), minaretBeaconMat);
+  beaconBand.position.y = 23.6;
+  minaret.add(beaconBand);
 
   const dome = new THREE.Mesh(new THREE.SphereGeometry(0.95, 14, 12), tileBandMat);
   dome.position.y = 24.5;
@@ -804,23 +973,38 @@ function buildFruitCartAndVendor(
   const groundY = -0.01; // rests flush on opposite sidewalk curb
 
   const woodTex = createWoodTexture('#82502a', '#533018');
-  const woodMat = new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.72 });
-  const darkWoodMat = new THREE.MeshStandardMaterial({ color: '#4c2c16', roughness: 0.78 });
+  const cartWoodPbr = getPbrMaps('wood', 2, 1);
+  const woodMat = new THREE.MeshStandardMaterial({
+    map: woodTex,
+    normalMap: cartWoodPbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: cartWoodPbr.roughnessMap,
+    roughness: 0.76,
+  });
+  const darkWoodMat = new THREE.MeshStandardMaterial({
+    color: '#4c2c16',
+    normalMap: cartWoodPbr.normalMap,
+    normalScale: new THREE.Vector2(0.55, 0.55),
+    roughnessMap: cartWoodPbr.roughnessMap,
+    roughness: 0.8,
+  });
   const metalMat = new THREE.MeshStandardMaterial({
     color: '#3c4340',
-    metalness: 0.6,
-    roughness: 0.38,
+    metalness: 0.68,
+    roughness: 0.34,
   });
   const brassMat = new THREE.MeshStandardMaterial({
     color: '#dfb350',
-    metalness: 0.75,
-    roughness: 0.26,
+    metalness: 0.82,
+    roughness: 0.22,
+    envMapIntensity: 1.3,
   });
 
   // Cart flatbed deck (2.25m wide x 1.0m deep)
   const deckY = groundY + 0.84;
   const deck = new THREE.Mesh(new THREE.BoxGeometry(2.25, 0.12, 1.0), woodMat);
   deck.position.set(0, deckY, 0);
+  deck.castShadow = true;
   deck.receiveShadow = true;
   cart.add(deck);
 
@@ -840,12 +1024,14 @@ function buildFruitCartAndVendor(
   backLip.position.z = -0.48;
   cart.add(backLip);
 
-  // Two large spoked wooden/iron cart wheels on the left/right edges
+  // Two large spoked wooden/iron cart wheels on the left/right edges (spokes instanced per wheel!)
   const wheelR = 0.42;
+  const spokeGeo = new THREE.CylinderGeometry(0.018, 0.018, wheelR * 2, 6);
   for (const wx of [-1.18, 1.18]) {
     const wGroup = new THREE.Group();
     const rim = new THREE.Mesh(new THREE.TorusGeometry(wheelR, 0.045, 6, 12), darkWoodMat);
     rim.rotation.y = Math.PI / 2;
+    rim.castShadow = true;
     wGroup.add(rim);
     const ironBand = new THREE.Mesh(new THREE.TorusGeometry(wheelR + 0.032, 0.015, 5, 12), metalMat);
     ironBand.rotation.y = Math.PI / 2;
@@ -853,14 +1039,17 @@ function buildFruitCartAndVendor(
     const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.14, 12), metalMat);
     hub.rotation.z = Math.PI / 2;
     wGroup.add(hub);
+    const spokeInst = new THREE.InstancedMesh(spokeGeo, darkWoodMat, 8);
     for (let s = 0; s < 8; s++) {
-      const spoke = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.018, 0.018, wheelR * 2, 6),
-        darkWoodMat,
-      );
-      spoke.rotation.x = (s / 8) * Math.PI;
-      wGroup.add(spoke);
+      _instDummy.position.set(0, 0, 0);
+      _instDummy.rotation.set((s / 8) * Math.PI, 0, 0);
+      _instDummy.scale.set(1, 1, 1);
+      _instDummy.updateMatrix();
+      spokeInst.setMatrixAt(s, _instDummy.matrix);
     }
+    spokeInst.instanceMatrix.needsUpdate = true;
+    spokeInst.computeBoundingSphere();
+    wGroup.add(spokeInst);
     wGroup.position.set(wx, groundY + wheelR + 0.02, 0);
     cart.add(wGroup);
   }
@@ -925,41 +1114,68 @@ function buildFruitCartAndVendor(
     cg.add(box);
 
     if (cd.kind === 'oranges' || cd.kind === 'apples_red' || cd.kind === 'pomegranate') {
-      const fMat =
-        cd.kind === 'oranges' ? orangeMat : cd.kind === 'pomegranate' ? pomMat : appleMat;
+      const baseColorHex =
+        cd.kind === 'oranges'
+          ? orangeMat.color.getHex()
+          : cd.kind === 'pomegranate'
+            ? pomMat.color.getHex()
+            : appleMat.color.getHex();
       const geo = new THREE.SphereGeometry(0.068, 6, 5);
+      const instMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.42 });
+      const inst = new THREE.InstancedMesh(geo, instMat, 12);
+      const dummy = new THREE.Object3D();
+      const tmpColor = new THREE.Color();
       for (let i = 0; i < 12; i++) {
         const col = i % 4;
         const row = Math.floor(i / 4);
         const layer = row === 2 ? 1 : 0;
-        const f = new THREE.Mesh(
-          geo,
-          cd.kind === 'apples_red' && i % 4 === 3 ? appleGreenMat : fMat,
-        );
-        f.position.set(
+        dummy.position.set(
           -0.2 + col * 0.132,
           0.11 + layer * 0.055,
           -0.08 + (row % 2) * 0.13,
         );
-        cg.add(f);
+        dummy.rotation.set(i * 0.3, i * 0.7, 0);
+        dummy.scale.setScalar(0.92 + ((i * 37) % 17) * 0.01);
+        dummy.updateMatrix();
+        inst.setMatrixAt(i, dummy.matrix);
+        tmpColor.setHex(
+          cd.kind === 'apples_red' && i % 4 === 3 ? appleGreenMat.color.getHex() : baseColorHex,
+        );
+        tmpColor.offsetHSL(0, 0, ((i % 5) - 2) * 0.018);
+        inst.setColorAt(i, tmpColor);
       }
+      inst.instanceMatrix.needsUpdate = true;
+      if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+      inst.computeBoundingSphere();
+      cg.add(inst);
     } else if (cd.kind === 'pears') {
       const geo = new THREE.ConeGeometry(0.06, 0.14, 6);
+      const inst = new THREE.InstancedMesh(geo, pearMat, 10);
+      const dummy = new THREE.Object3D();
       for (let i = 0; i < 10; i++) {
-        const p = new THREE.Mesh(geo, pearMat);
-        p.position.set(-0.22 + (i % 5) * 0.11, 0.13 + (i >= 5 ? 0.04 : 0), i >= 5 ? -0.06 : 0.07);
-        p.rotation.z = (i % 2 === 0 ? 1 : -1) * 0.28;
-        cg.add(p);
+        dummy.position.set(-0.22 + (i % 5) * 0.11, 0.13 + (i >= 5 ? 0.04 : 0), i >= 5 ? -0.06 : 0.07);
+        dummy.rotation.set(0, i * 0.4, (i % 2 === 0 ? 1 : -1) * 0.28);
+        dummy.scale.setScalar(0.92 + (i % 3) * 0.07);
+        dummy.updateMatrix();
+        inst.setMatrixAt(i, dummy.matrix);
       }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      cg.add(inst);
     } else if (cd.kind === 'bananas') {
       const solidBanGeo = createSolidBananaGeometry();
+      const inst = new THREE.InstancedMesh(solidBanGeo, bananaMat, 6);
+      const dummy = new THREE.Object3D();
       for (let b = 0; b < 6; b++) {
-        const mesh = new THREE.Mesh(solidBanGeo, bananaMat);
-        mesh.scale.setScalar(1.18);
-        mesh.position.set(-0.2 + b * 0.08, 0.145 + (b % 2) * 0.02, (b % 2) * 0.06 - 0.03);
-        mesh.rotation.set(0.22, (b % 2 === 0 ? 1 : -1) * 0.18, (b - 2.5) * 0.08);
-        cg.add(mesh);
+        dummy.position.set(-0.2 + b * 0.08, 0.145 + (b % 2) * 0.02, (b % 2) * 0.06 - 0.03);
+        dummy.rotation.set(0.22, (b % 2 === 0 ? 1 : -1) * 0.18, (b - 2.5) * 0.08);
+        dummy.scale.setScalar(1.18);
+        dummy.updateMatrix();
+        inst.setMatrixAt(b, dummy.matrix);
       }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      cg.add(inst);
     } else if (cd.kind === 'watermelon') {
       const m1 = new THREE.Mesh(new THREE.SphereGeometry(0.16, 8, 6), melonMat);
       m1.scale.set(1.22, 0.9, 0.92);
@@ -1254,22 +1470,28 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
   const sidewalkTopY = -0.01;
   const sidewalkH = 0.08;
   const roadY = sidewalkTopY - sidewalkH; // -0.09
-  const litWinMat = new THREE.MeshStandardMaterial({
+  const litWinMat = new THREE.MeshPhysicalMaterial({
     map: createCityWindowTexture(),
-    roughness: 0.24,
+    roughness: 0.16,
     metalness: 0.25,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.08,
+    envMapIntensity: 1.35,
     emissive: '#ffb95e',
     emissiveIntensity: 0,
   });
-  const unlitWinMat = new THREE.MeshStandardMaterial({
+  const unlitWinMat = new THREE.MeshPhysicalMaterial({
     map: litWinMat.map,
-    roughness: 0.24,
+    roughness: 0.18,
     metalness: 0.25,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.1,
+    envMapIntensity: 1.35,
   });
   const recessMat = new THREE.MeshStandardMaterial({
     color: '#1b1d1c',
     emissive: '#ffb85a',
-    emissiveIntensity: 0.12,
+    emissiveIntensity: 0.14,
     roughness: 0.35,
   });
   const laundryMats = ['#f4efe6', '#d85a4a', '#2e7bb5', '#f2cf68'].map(
@@ -1284,33 +1506,76 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
   const lampGlassMat = new THREE.MeshStandardMaterial({
     color: '#fff4d4',
     emissive: '#ffb84d',
-    emissiveIntensity: 0.18,
-    roughness: 0.2,
+    emissiveIntensity: 0.24,
+    roughness: 0.18,
   });
   const lampPoleMat = new THREE.MeshStandardMaterial({
     color: '#1f2523',
-    metalness: 0.62,
-    roughness: 0.4,
+    metalness: 0.68,
+    roughness: 0.34,
+    envMapIntensity: 1.2,
   });
   const nightLampMats: THREE.MeshStandardMaterial[] = [lampGlassMat];
   const streetLights: THREE.PointLight[] = [];
   const laundryItems: THREE.Mesh[] = [];
   const swayList: THREE.Object3D[] = [];
 
+  const sidewalkPbr = getPbrMaps('sidewalk', 16, 1);
+  const asphaltPbr = getPbrMaps('asphalt', 12, 2);
+  const stonePbr = getPbrMaps('stone', 2, 1);
+  const plasterPbr = getPbrMaps('plaster', 2, 2);
+  const woodPbr = getPbrMaps('wood', 1, 2);
+  const shutterPbr = getPbrMaps('shutter', 1, 1);
+  const groundStonePbr = getPbrMaps('stone', 14, 10);
+
+  const collector: OutdoorInstanceCollector = {
+    pickets: [],
+    balconyFlowers: [],
+    winSills: [],
+    winLintels: [],
+    winShutters: [],
+    lampPlinths: [],
+    lampShafts: [],
+    lampCaps: [],
+    lampLanterns: [],
+  };
+
   const sidewalkTex = createSidewalkTileTexture();
-  const sidewalkMat = new THREE.MeshStandardMaterial({ map: sidewalkTex, roughness: 0.85 });
+  const sidewalkMat = new THREE.MeshStandardMaterial({
+    map: sidewalkTex,
+    normalMap: sidewalkPbr.normalMap,
+    normalScale: new THREE.Vector2(0.85, 0.85),
+    roughnessMap: sidewalkPbr.roughnessMap,
+    displacementMap: sidewalkPbr.displacementMap,
+    displacementScale: 0.02,
+    displacementBias: -0.01,
+    roughness: 0.9,
+  });
   const roadTex = createCityRoadTexture();
-  const roadMat = new THREE.MeshStandardMaterial({ map: roadTex, roughness: 0.92 });
+  const roadMat = new THREE.MeshStandardMaterial({
+    map: roadTex,
+    normalMap: asphaltPbr.normalMap,
+    normalScale: new THREE.Vector2(0.95, 0.95),
+    roughnessMap: asphaltPbr.roughnessMap,
+    displacementMap: asphaltPbr.displacementMap,
+    displacementScale: 0.032,
+    displacementBias: -0.016,
+    roughness: 0.94,
+  });
   const curbRedMat = new THREE.MeshStandardMaterial({ color: '#b83c2a', roughness: 0.82 });
   const curbWhiteMat = new THREE.MeshStandardMaterial({ color: '#ede7da', roughness: 0.82 });
 
   // Extend ground plane underneath everything so zero void is ever visible
   const groundFill = new THREE.Mesh(
     new THREE.PlaneGeometry(96, 62),
-    new THREE.MeshStandardMaterial({ color: '#bfb29d', roughness: 0.96 }),
+    new THREE.MeshStandardMaterial({
+      color: '#bfb29d',
+      roughnessMap: groundStonePbr.roughnessMap,
+      roughness: 0.96,
+    }),
   );
   groundFill.rotation.x = -Math.PI / 2;
-  groundFill.position.set(0, roadY - 0.02, -16);
+  groundFill.position.set(0, roadY - 0.028, -16);
   nbGroup.add(groundFill);
 
   // Extended sidewalks flanking our shop (skipping center x in [-7, 7] where models.ts already built the shop sidewalk)
@@ -1318,55 +1583,84 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
     [-22.5, 31],
     [22.5, 31],
   ] as [number, number][]) {
-    const ext = new THREE.Mesh(new THREE.BoxGeometry(sw, sidewalkH, 1.5), sidewalkMat);
+    const ext = new THREE.Mesh(new THREE.BoxGeometry(sw, sidewalkH, 1.5, 24, 1, 4), sidewalkMat);
     ext.position.set(sx, sidewalkTopY - sidewalkH / 2, -4.69);
     ext.receiveShadow = true;
     nbGroup.add(ext);
   }
 
-  // Painted Moroccan red-and-white curb blocks along shop sidewalk outer edge (z = -5.44)
-  for (let cx = -24; cx <= 24; cx += 1.2) {
-    const isRed = Math.round(cx / 1.2) % 2 === 0;
-    const curb = new THREE.Mesh(
-      new THREE.BoxGeometry(1.18, 0.09, 0.14),
-      isRed ? curbRedMat : curbWhiteMat,
-    );
-    curb.position.set(cx, roadY + 0.045, -5.44);
-    nbGroup.add(curb);
+  // Painted Moroccan red-and-white curb blocks along both sidewalks (1 single GPU InstancedMesh draw call!)
+  const curbGeo = new THREE.BoxGeometry(1.18, 0.09, 0.14);
+  const curbInstMat = new THREE.MeshStandardMaterial({
+    color: '#ffffff',
+    normalMap: stonePbr.normalMap,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    roughnessMap: stonePbr.roughnessMap,
+    roughness: 0.86,
+  });
+  const curbXs: number[] = [];
+  for (let cx = -24; cx <= 24; cx += 1.2) curbXs.push(cx);
+  const curbInst = new THREE.InstancedMesh(curbGeo, curbInstMat, curbXs.length * 2);
+  const curbDummy = new THREE.Object3D();
+  const curbColor = new THREE.Color();
+  let curbIdx = 0;
+  for (const cz of [-5.44, -11.4]) {
+    for (const cx of curbXs) {
+      const isRed = Math.round(cx / 1.2) % 2 === 0;
+      curbDummy.position.set(cx, roadY + 0.045, cz);
+      curbDummy.rotation.set(0, 0, 0);
+      curbDummy.scale.set(1, 1, 1);
+      curbDummy.updateMatrix();
+      curbInst.setMatrixAt(curbIdx, curbDummy.matrix);
+      curbColor.set(isRed ? curbRedMat.color : curbWhiteMat.color);
+      curbInst.setColorAt(curbIdx, curbColor);
+      curbIdx++;
+    }
   }
+  curbInst.instanceMatrix.needsUpdate = true;
+  if (curbInst.instanceColor) curbInst.instanceColor.needsUpdate = true;
+  curbInst.computeBoundingSphere();
+  curbInst.receiveShadow = true;
+  nbGroup.add(curbInst);
 
-  // Main city asphalt/cobble road (z in [-11.4, -5.44])
-  const road = new THREE.Mesh(new THREE.PlaneGeometry(76, 6.0), roadMat);
+  // Main city asphalt/cobble road (z in [-11.4, -5.44]) subdivided for PBR displacement
+  const road = new THREE.Mesh(new THREE.PlaneGeometry(76, 6.0, 56, 12), roadMat);
   road.rotation.x = -Math.PI / 2;
   road.position.set(0, roadY + 0.004, -8.42);
   road.receiveShadow = true;
   nbGroup.add(road);
 
-  // Crosswalk stripes to the right of the shop for urban realism
-  const stripeMat = new THREE.MeshStandardMaterial({ color: '#ece5d4', roughness: 0.88 });
-  for (let sz = -6.0; sz >= -10.8; sz -= 0.82) {
-    const stripe = new THREE.Mesh(new THREE.PlaneGeometry(2.1, 0.42), stripeMat);
-    stripe.rotation.x = -Math.PI / 2;
-    stripe.position.set(6.4, roadY + 0.01, sz);
-    nbGroup.add(stripe);
+  // Crosswalk stripes merged into a single GPU InstancedMesh (lifted above displaced asphalt max +0.016)
+  const stripeMat = new THREE.MeshStandardMaterial({
+    color: '#ece5d4',
+    roughnessMap: stonePbr.roughnessMap,
+    roughness: 0.9,
+  });
+  const stripeZs: number[] = [];
+  for (let sz = -6.0; sz >= -10.8; sz -= 0.82) stripeZs.push(sz);
+  const stripeInst = new THREE.InstancedMesh(
+    new THREE.PlaneGeometry(2.1, 0.42),
+    stripeMat,
+    stripeZs.length,
+  );
+  const stripeDummy = new THREE.Object3D();
+  for (let i = 0; i < stripeZs.length; i++) {
+    stripeDummy.position.set(6.4, roadY + 0.022, stripeZs[i]);
+    stripeDummy.rotation.set(-Math.PI / 2, 0, 0);
+    stripeDummy.scale.set(1, 1, 1);
+    stripeDummy.updateMatrix();
+    stripeInst.setMatrixAt(i, stripeDummy.matrix);
   }
+  stripeInst.instanceMatrix.needsUpdate = true;
+  stripeInst.computeBoundingSphere();
+  stripeInst.receiveShadow = true;
+  nbGroup.add(stripeInst);
 
-  // Opposite sidewalk across the street (z in [-13.4, -11.4])
-  const oppSidewalk = new THREE.Mesh(new THREE.BoxGeometry(76, sidewalkH, 2.0), sidewalkMat);
+  // Opposite sidewalk across the street (z in [-13.4, -11.4]) subdivided for sidewalk slab displacement
+  const oppSidewalk = new THREE.Mesh(new THREE.BoxGeometry(76, sidewalkH, 2.0, 48, 1, 6), sidewalkMat);
   oppSidewalk.position.set(0, sidewalkTopY - sidewalkH / 2, -12.4);
   oppSidewalk.receiveShadow = true;
   nbGroup.add(oppSidewalk);
-
-  // Opposite curbstone blocks (z = -11.4)
-  for (let cx = -24; cx <= 24; cx += 1.2) {
-    const isRed = Math.round(cx / 1.2) % 2 === 0;
-    const curb = new THREE.Mesh(
-      new THREE.BoxGeometry(1.18, 0.09, 0.14),
-      isRed ? curbRedMat : curbWhiteMat,
-    );
-    curb.position.set(cx, roadY + 0.045, -11.4);
-    nbGroup.add(curb);
-  }
 
   const shared = {
     winTex: litWinMat.map as THREE.CanvasTexture,
@@ -1376,17 +1670,34 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
     laundryMats,
     ironMat: new THREE.MeshStandardMaterial({
       color: '#222629',
-      metalness: 0.65,
-      roughness: 0.42,
+      metalness: 0.72,
+      roughness: 0.36,
+      envMapIntensity: 1.2,
     }),
-    slabMat: new THREE.MeshStandardMaterial({ color: '#dfd2be', roughness: 0.82 }),
-    potMat: new THREE.MeshStandardMaterial({ color: '#b55c38', roughness: 0.8 }),
+    slabMat: new THREE.MeshStandardMaterial({
+      color: '#dfd2be',
+      normalMap: stonePbr.normalMap,
+      normalScale: new THREE.Vector2(0.6, 0.6),
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 0.86,
+    }),
+    potMat: new THREE.MeshStandardMaterial({
+      color: '#b55c38',
+      normalMap: stonePbr.normalMap,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughnessMap: stonePbr.roughnessMap,
+      roughness: 0.84,
+    }),
     plantMat: new THREE.MeshStandardMaterial({ color: '#2e6f3e', roughness: 0.82 }),
     flowerMat: new THREE.MeshStandardMaterial({ color: '#c43e6d', roughness: 0.72 }),
+    plasterPbr,
+    woodPbr,
+    shutterPbr,
     redAwningTex: createAwningTexture(),
     greenAwningTex: createFruitCartCanopyTexture(),
     nightWindowMats,
     laundryItems,
+    collector,
   };
 
   // Row of realistic Moroccan city apartment buildings & houses directly across from the shop (zFront = -13.4, facing +Z)
@@ -1570,18 +1881,27 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
 
   // Exterior-only plaster seam pilasters joining the expanded shop front corners (±6.8) to the flanking buildings (±7.18)
   // Placed strictly in front of z = -3.94 so they never touch the shop interior walls or front wall face.
-  const pilasterMat = new THREE.MeshStandardMaterial({ color: '#e6d7be', roughness: 0.9 });
+  const pilasterMat = new THREE.MeshStandardMaterial({
+    color: '#e6d7be',
+    normalMap: plasterPbr.normalMap,
+    normalScale: new THREE.Vector2(0.7, 0.7),
+    roughnessMap: plasterPbr.roughnessMap,
+    displacementMap: plasterPbr.displacementMap,
+    displacementScale: 0.018,
+    displacementBias: -0.009,
+    roughness: 0.9,
+  });
   for (const side of [-1, 1] as const) {
-    const pilaster = new THREE.Mesh(new THREE.BoxGeometry(0.38, 3.55, 0.09), pilasterMat);
+    const pilaster = new THREE.Mesh(new THREE.BoxGeometry(0.38, 3.55, 0.09, 2, 8, 1), pilasterMat);
     pilaster.position.set(side * 6.99, 1.765, -3.995);
     pilaster.receiveShadow = true;
     nbGroup.add(pilaster);
   }
 
   // Distant Moroccan city skyline & mosque minaret
-  buildDistantMinaretAndSkyline(nbGroup);
+  buildDistantMinaretAndSkyline(nbGroup, nightLampMats);
 
-  // Ornate street lamps along both sidewalks
+  // Ornate street lamps along both sidewalks (collected into 4 single GPU InstancedMesh draw calls!)
   for (const [lx, lz] of [
     [-7.8, -5.05],
     [7.8, -5.05],
@@ -1590,9 +1910,64 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
     [-14.5, -11.75],
     [14.5, -11.75],
   ] as [number, number][]) {
-    const pt = buildStreetLamp(nbGroup, lx, lz, nightLampMats, lampPoleMat);
+    const pt = buildStreetLamp(nbGroup, lx, lz, collector);
     if (pt) streetLights.push(pt);
   }
+
+  // Flush collected outdoor architectural & street-lamp geometry into GPU InstancedMeshes
+  const flushMatrices = (
+    matrices: THREE.Matrix4[],
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    castShadow = false,
+    receiveShadow = false,
+  ) => {
+    if (matrices.length === 0) return;
+    const inst = new THREE.InstancedMesh(geo, mat, matrices.length);
+    for (let i = 0; i < matrices.length; i++) {
+      inst.setMatrixAt(i, matrices[i]);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+    inst.castShadow = castShadow;
+    inst.receiveShadow = receiveShadow;
+    nbGroup.add(inst);
+  };
+
+  flushMatrices(collector.pickets, new THREE.BoxGeometry(0.025, 0.92, 0.025), shared.ironMat, false, false);
+  flushMatrices(collector.balconyFlowers, new THREE.SphereGeometry(0.045, 7, 7), shared.flowerMat, false, false);
+  flushMatrices(collector.winSills, new THREE.BoxGeometry(1.34, 0.09, 0.22), shared.slabMat, false, true);
+  flushMatrices(collector.winLintels, new THREE.BoxGeometry(1.28, 0.1, 0.14), shared.slabMat, false, true);
+
+  if (collector.winShutters.length > 0) {
+    const shutterInstMat = new THREE.MeshStandardMaterial({
+      color: '#ffffff',
+      normalMap: shutterPbr.normalMap,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: shutterPbr.roughnessMap,
+      roughness: 0.65,
+    });
+    const shutterInst = new THREE.InstancedMesh(
+      new THREE.BoxGeometry(0.32, 1.28, 0.045),
+      shutterInstMat,
+      collector.winShutters.length,
+    );
+    for (let i = 0; i < collector.winShutters.length; i++) {
+      const entry = collector.winShutters[i];
+      shutterInst.setMatrixAt(i, entry.matrix);
+      if (entry.color) shutterInst.setColorAt(i, entry.color);
+    }
+    shutterInst.instanceMatrix.needsUpdate = true;
+    if (shutterInst.instanceColor) shutterInst.instanceColor.needsUpdate = true;
+    shutterInst.computeBoundingSphere();
+    shutterInst.receiveShadow = true;
+    nbGroup.add(shutterInst);
+  }
+
+  flushMatrices(collector.lampPlinths, new THREE.CylinderGeometry(0.14, 0.2, 0.55, 8), lampPoleMat, true, true);
+  flushMatrices(collector.lampShafts, new THREE.CylinderGeometry(0.055, 0.09, 3.85, 8), lampPoleMat, true, false);
+  flushMatrices(collector.lampCaps, new THREE.ConeGeometry(0.24, 0.18, 6), lampPoleMat, true, false);
+  flushMatrices(collector.lampLanterns, new THREE.CylinderGeometry(0.18, 0.12, 0.38, 6), lampGlassMat, false, false);
 
   // Sidewalk bitter-orange & palm trees
   buildCityTree(nbGroup, -7.8, -12.35, 'orange', swayList);
@@ -1601,7 +1976,7 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
   buildCityTree(nbGroup, 12.9, -4.65, 'orange', swayList);
 
   // Parked Moroccan red delivery scooter across near the bakery
-  buildParkedScooter(nbGroup, -5.8, -10.95, 1.48);
+  buildParkedScooter(nbGroup, -5.8, -10.95, 1.48, nightLampMats);
 
   // Hero Focal Prop: Fruit Cart (كروسة ديسير) with vendor & rotating neighborhood shoppers!
   const { vendor, shopperSystem } = buildFruitCartAndVendor(nbGroup, 0.25, -12.02);
@@ -1780,15 +2155,16 @@ export function buildNeighborhood(scene: THREE.Scene): NeighborhoodController {
       crown.rotation.z = Math.sin(elapsed * 1.1 + idx * 1.7) * 0.035;
     });
 
-    // 4. Automatic warm apartment window lights & street lanterns from dusk to night
+    // 4. Automatic warm apartment window lights, storefronts, minaret & street lanterns
     const nightBlend = THREE.MathUtils.clamp((dayProgress - 0.5) / 0.24, 0, 1);
     if (Math.abs(nightBlend - lastNightBlend) > 0.006) {
       lastNightBlend = nightBlend;
-      const winGlow = nightBlend * 0.88;
-      for (const mat of nightWindowMats) {
-        mat.emissiveIntensity = winGlow;
+      litWinMat.emissiveIntensity = nightBlend * 0.92;
+      recessMat.emissiveIntensity = 0.12 + nightBlend * 0.72;
+      for (let i = 2; i < nightWindowMats.length; i++) {
+        nightWindowMats[i].emissiveIntensity = 0.14 + nightBlend * 0.58;
       }
-      const lampGlow = 0.12 + nightBlend * 2.1;
+      const lampGlow = 0.2 + nightBlend * 1.85;
       for (const mat of nightLampMats) {
         mat.emissiveIntensity = lampGlow;
       }
